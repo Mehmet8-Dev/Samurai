@@ -18,11 +18,16 @@ std::map<std::string, double> run_dns_profile(const Profile& profile, const Runt
   std::size_t tx_bytes = 0;
   std::size_t rx_bytes = 0;
 
+  const auto dns_start = std::chrono::steady_clock::now();
   const std::string server_ip = profile.target_ip;
   const uint16_t server_port = static_cast<uint16_t>(profile.target_port > 0 ? profile.target_port : 53);
 
   for (int i = 0; i < attempts; ++i) {
-    std::string hostname = profile.host_header.empty() ? (profile.target_ip.empty() ? "example.com" : profile.target_ip) : profile.host_header;
+    std::string hostname = profile.host_header.empty()
+                               ? ((profile.target_ip.empty() || profile.target_ip == "127.0.0.1" || profile.target_ip == "localhost")
+                                      ? "example.com"
+                                      : profile.target_ip)
+                               : profile.host_header;
     std::string qtype = "A";
     int edns0 = 1;
     std::string ecs_subnet = "";
@@ -37,11 +42,8 @@ std::map<std::string, double> run_dns_profile(const Profile& profile, const Runt
     }
 
     dns::DnsResponse resp;
-    if (!server_ip.empty() && server_ip != "example.com" && server_ip != "localhost" && server_ip != "127.0.0.1") {
+    if (!server_ip.empty() && server_ip != "example.com") {
       resp = engine.resolve_network(server_ip, server_port, hostname, protocol, qtype, edns0, ecs_subnet, profile.timeout_ms > 0 ? profile.timeout_ms : 2000);
-      if (!resp.success) {
-        resp = engine.resolve(hostname, protocol, qtype, edns0, ecs_subnet);
-      }
     } else {
       resp = engine.resolve(hostname, protocol, qtype, edns0, ecs_subnet);
     }
@@ -64,8 +66,10 @@ std::map<std::string, double> run_dns_profile(const Profile& profile, const Runt
   out["responses_total"] = static_cast<double>(sent);
   out["dns_queries_sent"] = static_cast<double>(attempts);
   out["dns_responses_parsed"] = static_cast<double>(sent);
+  const double elapsed_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - dns_start).count();
   out["l7_tx_bytes"] = static_cast<double>(tx_bytes);
   out["l7_rx_bytes"] = static_cast<double>(rx_bytes);
+  out["l7_rps"] = elapsed_s > 0.0 ? (static_cast<double>(sent) / elapsed_s) : 0.0;
   return out;
 }
 

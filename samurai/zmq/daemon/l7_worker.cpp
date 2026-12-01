@@ -520,18 +520,7 @@ int main(int argc, char** argv) {
         const std::string& scenario_ref = params.scenario_ref;
         const bool use_l7_emu =
             dispatch_protocol == "http1" || dispatch_protocol == "http2" || dispatch_protocol == "quic" ||
-            !scenario_ref.empty();
-
-        if (dispatch_protocol == "dns") {
-          (void)SendFrame(
-              push,
-              static_cast<std::uint8_t>(samurai::wire::MessageType::ERROR),
-              header.correlation_id,
-              samurai::wire::WorkerKind::L7,
-              job_id,
-              JsonError("l7_dns_engine_not_yet_implemented"));
-          continue;
-        }
+            dispatch_protocol == "dns" || !scenario_ref.empty();
 
         std::vector<std::uint8_t> request_payload;
         if (params.has_payload && !params.payload_ref.empty()) {
@@ -644,9 +633,10 @@ int main(int argc, char** argv) {
               const char* emu_protocol = "http1";
               if (dispatch_protocol == "http2") emu_protocol = "http2";
               else if (dispatch_protocol == "quic") emu_protocol = "quic";
+              else if (dispatch_protocol == "dns") emu_protocol = "dns";
               profile.set("protocol", Value::Str(emu_protocol));
             }
-            if (profile.find("flow_program") == nullptr && !request_payload.empty()) {
+            if (profile.find("flow_program") == nullptr && !request_payload.empty() && dispatch_protocol != "dns") {
               // request_mix picks the emitted request line so the emu engine
               // sends a real method/path the WAF/rate-limiter reacts to (index 0
               // == GET /). A caller-supplied flow_program overrides this entirely.
