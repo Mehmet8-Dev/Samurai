@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <sstream>
 
+#include "../control/sut_probe.hpp"
 #include "runtime_tools.hpp"
 #include "scenario_tools.hpp"
 
@@ -455,6 +456,38 @@ ToolResult AutopilotManager::HandleRunWindow(const Value& args, const SafetyConf
     }
   }
 
+  // Optional SUT Prometheus correlation: overrides/feeds sample.latency_p99_ms
+  Value sut_json = Value::Null();
+  const std::string prom_url = OptStr(args, "sut_prometheus_url", OptStr(args, "prometheus_url", ""));
+  const std::string prom_p99_q = OptStr(args, "latency_p99_query", "");
+  if (!prom_url.empty() && !prom_p99_q.empty()) {
+    std::size_t scheme_pos = prom_url.find("://");
+    if (scheme_pos != std::string::npos) {
+      std::size_t auth_start = scheme_pos + 3;
+      std::size_t path_start = prom_url.find('/', auth_start);
+      std::string auth = (path_start == std::string::npos)
+                             ? prom_url.substr(auth_start)
+                             : prom_url.substr(auth_start, path_start - auth_start);
+      std::size_t colon = auth.rfind(':');
+      std::string prom_host = (colon != std::string::npos) ? auth.substr(0, colon) : auth;
+      std::string resolved_prom_ip;
+      auto pgate = ResolveMcpTarget(prom_host, eff_safety, resolved_prom_ip);
+      if (pgate.ok) {
+        samurai::control::SutProbeConfig pcfg;
+        pcfg.enabled = true;
+        pcfg.prometheus_url = prom_url;
+        pcfg.latency_p99_query = prom_p99_q;
+        pcfg.insecure = OptBool(args, "insecure", false);
+        samurai::control::SutProbe probe(pcfg);
+        auto sut_sample = probe.Scrape();
+        if (sut_sample.latency_p99_ms >= 0.0) {
+          sample.latency_p99_ms = sut_sample.latency_p99_ms;
+        }
+        sut_json = samurai::control::SutProbe::SampleJson(sut_sample);
+      }
+    }
+  }
+
   std::lock_guard<std::mutex> lock(mu_);
   auto it = sessions_.find(sid);
   if (it == sessions_.end()) {
@@ -462,6 +495,9 @@ ToolResult AutopilotManager::HandleRunWindow(const Value& args, const SafetyConf
   }
   Value step_out = StepSessionLocked(*it->second, sample, args);
   step_out.set("window_run", run_res.payload);
+  if (!sut_json.is_null()) {
+    step_out.set("sut_probe", std::move(sut_json));
+  }
   return MakeToolSuccess(std::move(step_out));
 }
 
@@ -483,6 +519,50 @@ ToolResult AutopilotManager::HandleStatus(const Value& args) {
   Value out = Value::Object();
   out.set("active_sessions", Value::Int(static_cast<std::int64_t>(sessions_.size())));
   out.set("sessions", std::move(arr));
+  return MakeToolSuccess(std::move(out));
+}
+
+ToolResult AutopilotManager::HandleExplain(const Value& args) {
+  const std::string sid = OptStr(args, "session_id", "");
+  if (sid.empty()) return MakeToolError("session_id is required");
+
+  std::lock_guard<std::mutex> lock(mu_);
+  auto it = sessions_.find(sid);
+  if (it == sessions_.end()) {
+    return MakeToolError("Unknown autopilot session_id: " + sid);
+  }
+  const Session& sess = *it->second;
+
+  Value out = SessionSummaryJson(sess);
+  Value reasons = Value::Array();
+  if (!sess.has_last_decision) {
+    reasons.push_back(Value::Str("No control step executed yet; controller is at initial setpoint."));
+  } else {
+    const auto& d = sess.last_decision;
+    if (d.done) {
+      reasons.push_back(Value::Str(std::string("Episode finished: ") + d.reason));
+    } else {
+      reasons.push_back(Value::Str(
+          "Setpoint adjusted to " + std::to_string(static_cast<long long>(d.setpoint_rps)) +
+          " RPS (best_good=" + std::to_string(static_cast<long long>(d.best_good_rps)) + ")"));
+    }
+    if (!d.reason.empty()) {
+      reasons.push_back(Value::Str("Controller reason: " + d.reason));
+    }
+  }
+  if (sess.ban_pressure >= 0.0) {
+    if (sess.ban_pressure >= 0.5) {
+      reasons.push_back(Value::Str(
+          "High WAF/ban pressure (" + std::to_string(sess.ban_pressure) +
+          ") — LeverShield & BanMemory are throttling aggressive path/rate levers."));
+    } else {
+      reasons.push_back(Value::Str(
+          "Nominal WAF/ban pressure (" + std::to_string(sess.ban_pressure) + ")."));
+    }
+  }
+  out.set("lever_shield_enabled", Value::Bool(sess.lever_shield_enabled));
+  out.set("ban_pressure", Value::Double(sess.ban_pressure));
+  out.set("explanations", std::move(reasons));
   return MakeToolSuccess(std::move(out));
 }
 

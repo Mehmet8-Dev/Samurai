@@ -93,6 +93,7 @@ ToolResult HandleBenchTcpFlows(const samurai::core::json::Value& args);
 ToolResult HandleBenchL7Userspace(const samurai::core::json::Value& args);
 ToolResult HandleClusterStatus(const samurai::core::json::Value& args, const SafetyConfig& safety);
 ToolResult HandleJobStatus(const samurai::core::json::Value& args);
+ToolResult HandleJobList(const samurai::core::json::Value& args);
 ToolResult HandleJobStop(const samurai::core::json::Value& args);
 
 }  // namespace samurai::mcp

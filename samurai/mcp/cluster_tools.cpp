@@ -263,6 +263,33 @@ ToolResult ClusterManager::HandleDiscover(const Value& args, const SafetyConfig&
   return MakeToolSuccess(std::move(out));
 }
 
+ToolResult ClusterManager::HandleEvents(const Value& args, const SafetyConfig& safety) const {
+  std::string safety_err;
+  const SafetyConfig eff_safety = EffectiveSafetyConfig(args, safety, &safety_err);
+  if (!safety_err.empty()) return MakeToolError("Invalid target authorization parameter: " + safety_err);
+
+  const std::string raw_host = OptStr(args, "host", "127.0.0.1");
+  std::string host;
+  const auto chk = ResolveMcpTarget(raw_host, eff_safety, host);
+  if (!chk.ok) {
+    return MakeToolError("Cluster host blocked by fail-closed MCP safety gate: " + chk.reason);
+  }
+  const int port = static_cast<int>(OptInt(args, "port", 8089));
+  if (port < 1 || port > 65535) {
+    return MakeToolError("port must be between 1 and 65535");
+  }
+  const std::string token = ResolveToken(args, /*write_op=*/false);
+  const bool include_metrics = OptBool(args, "include_metrics", true);
+
+  Value out = Value::Object();
+  out.set("endpoint", Value::Str("http://" + host + ":" + std::to_string(port)));
+  out.set("events", HttpCallLocal("GET", host, port, "/v1/cluster/events", token));
+  if (include_metrics) {
+    out.set("metrics", HttpCallLocal("GET", host, port, "/metrics", token));
+  }
+  return MakeToolSuccess(std::move(out));
+}
+
 ToolResult ClusterManager::HandleProvisionNode(const Value& args, const SafetyConfig& safety) const {
   std::string safety_err;
   const SafetyConfig eff_safety = EffectiveSafetyConfig(args, safety, &safety_err);

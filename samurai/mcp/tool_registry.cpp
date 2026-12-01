@@ -7,8 +7,11 @@
 #include <string>
 #include <vector>
 
+#include "diagnostics_tools.hpp"
 #include "discovery_tools.hpp"
 #include "embedded_skills.hpp"
+#include "extended_tools.hpp"
+#include "observability_tools.hpp"
 #include "runtime_tools.hpp"
 #include "scenario_tools.hpp"
 
@@ -54,6 +57,13 @@ Value PropNum(const char* desc) {
 Value PropBool(const char* desc) {
   Value p = Value::Object();
   p.set("type", Value::Str("boolean"));
+  if (desc && desc[0]) p.set("description", Value::Str(desc));
+  return p;
+}
+
+Value PropObj(const char* desc) {
+  Value p = Value::Object();
+  p.set("type", Value::Str("object"));
   if (desc && desc[0]) p.set("description", Value::Str(desc));
   return p;
 }
@@ -748,6 +758,226 @@ void RegisterAllTools(McpServer& server,
         [](const Value& a) { return HandleJobStop(a); },
     });
   }
+  {
+    Value props = Value::Object();
+    props.set("status", PropStr("Optional status filter (running, completed, failed, stopped, timed_out)."));
+    props.set("tool_name", PropStr("Optional tool_name filter."));
+    props.set("limit", PropInt("Maximum jobs to return (1..1000, default 100)."));
+    server.RegisterTool({
+        "samurai_job_list",
+        "List and filter active and historical async soak jobs tracked by the MCP server.",
+        SchemaWithProps(std::move(props)),
+        [](const Value& a) { return HandleJobList(a); },
+    });
+  }
+  {
+    Value props = Value::Object();
+    props.set("host", PropStr("samurai_master Management API host (default: 127.0.0.1)."));
+    props.set("port", PropInt("samurai_master Management API port (default: 8089)."));
+    props.set("token", PropStr("Optional Bearer token."));
+    props.set("include_metrics", PropBool("Include Prometheus /metrics text (default: true)."));
+    props.set("allow_target", PropStr("Optional per-call target authorization."));
+    server.RegisterTool({
+        "samurai_cluster_events",
+        "Query samurai_master /v1/cluster/events and /metrics for worker health, shard changes, and cluster anomalies.",
+        SchemaWithProps(std::move(props)),
+        [&cluster, safety](const Value& a) { return cluster.HandleEvents(a, safety); },
+    });
+  }
+  {
+    Value props = Value::Object();
+    props.set("prometheus_url", PropStr("Prometheus base URL (e.g. http://127.0.0.1:9090)."));
+    props.set("latency_p99_query", PropStr("Optional PromQL instant query returning p99 latency in ms."));
+    props.set("queries", PropArray("Optional array of {name, promql} instant queries.", "object"));
+    props.set("insecure", PropBool("Skip TLS verification for dev Prometheus endpoints."));
+    props.set("timeout_s", PropInt("HTTP timeout in seconds (1..60, default 5)."));
+    props.set("allow_target", PropStr("Optional per-call target authorization."));
+    server.RegisterTool({
+        "samurai_sut_probe",
+        "Scrape System-Under-Test (SUT) Prometheus /api/v1/query instant metrics (CPU, p99 latency, pool usage) for load correlation.",
+        SchemaWithProps(std::move(props), {"prometheus_url"}),
+        [safety](const Value& a) { return HandleSutProbe(a, safety); },
+    });
+  }
+  {
+    Value props = Value::Object();
+    props.set("health_url", PropStr("HTTP(S) health endpoint URL (e.g. http://127.0.0.1:8080/healthz)."));
+    props.set("expected_status", PropInt("Expected HTTP status code (default: 200)."));
+    props.set("prometheus_url", PropStr("Optional Prometheus base URL."));
+    props.set("promql", PropStr("Optional PromQL instant query threshold check."));
+    props.set("max_value", PropNum("Optional maximum allowed PromQL scalar value."));
+    props.set("min_value", PropNum("Optional minimum allowed PromQL scalar value."));
+    props.set("timeout_s", PropInt("Max wait duration in seconds (1..300, default 30)."));
+    props.set("interval_ms", PropInt("Poll interval in ms (100..10000, default 500)."));
+    props.set("insecure", PropBool("Skip TLS verification (dev only)."));
+    props.set("allow_target", PropStr("Optional per-call target authorization."));
+    server.RegisterTool({
+        "samurai_sut_wait_healthy",
+        "Poll a target HTTP health endpoint and/or Prometheus PromQL threshold until the SUT is healthy or timeout expires.",
+        SchemaWithProps(std::move(props)),
+        [safety](const Value& a) { return HandleSutWaitHealthy(a, safety); },
+    });
+  }
+  {
+    Value props = Value::Object();
+    props.set("stats", PropObj("RunStats / benchmark stats JSON object."));
+    props.set("thresholds", PropObj("KpiThresholds object (min_rate_accuracy_pct, max_wire_loss_pct, max_errors, min_sent, min_tls_handshakes, min_dns_queries, min_dhcp_leases, min_zc_tx_bytes, max_tcp_overflows)."));
+    server.RegisterTool({
+        "samurai_evaluate_kpi",
+        "Evaluate native KpiThresholds against a benchmark RunStats object and return a structured Pass/Fail gate verdict.",
+        SchemaWithProps(std::move(props), {"stats", "thresholds"}),
+        [](const Value& a) { return HandleEvaluateKpi(a); },
+    });
+  }
+  {
+    Value props = Value::Object();
+    props.set("baseline", PropObj("Baseline run report or stats JSON object."));
+    props.set("candidate", PropObj("Candidate run report or stats JSON object."));
+    server.RegisterTool({
+        "samurai_compare_runs",
+        "Compare two benchmark/soak runs (baseline vs candidate) across RPS, latency, errors, and wire loss, flagging regressions.",
+        SchemaWithProps(std::move(props), {"baseline", "candidate"}),
+        [](const Value& a) { return HandleCompareRuns(a); },
+    });
+  }
+  {
+    Value props = Value::Object();
+    props.set("collector_ip", PropStr("Collector IPv4/hostname (default: 127.0.0.1)."));
+    props.set("collector_port", PropInt("Collector UDP port (default: 4739 for IPFIX, 2055 for NetFlow v9)."));
+    props.set("observation_domain_id", PropInt("IPFIX Observation Domain ID (default: 1)."));
+    props.set("netflow_v9", PropBool("Use NetFlow v9 instead of IPFIX v10 (default: false)."));
+    props.set("send_udp", PropBool("Transmit a test IPFIX/NetFlow packet over UDP to collector (default: false)."));
+    props.set("allow_target", PropStr("Optional per-call target authorization."));
+    server.RegisterTool({
+        "samurai_ipfix_probe",
+        "Build and validate IPFIX (v10) or NetFlow v9 template + flow records via samurai_telemetry, optionally sending a test UDP packet.",
+        SchemaWithProps(std::move(props)),
+        [safety](const Value& a) { return HandleIpfixProbe(a, safety); },
+    });
+  }
+  {
+    Value props = Value::Object();
+    props.set("path", PropStr("Path to RBAC audit log JSONL file."));
+    server.RegisterTool({
+        "samurai_audit_verify",
+        "Verify a tamper-evident SHA-256 chained RBAC audit log file using RbacAuditLog::Verify().",
+        SchemaWithProps(std::move(props), {"path"}),
+        [](const Value& a) { return HandleAuditVerify(a); },
+    });
+  }
+  {
+    Value props = Value::Object();
+    props.set("allow_target", PropStr("Optional per-call allow_target preview."));
+    server.RegisterTool({
+        "samurai_safety_policy",
+        "Inspect active fail-closed MCP SafetyConfig boundaries (allow_targets, deny_targets, max_packet_count, max_timeout_s, workers, protocols).",
+        SchemaWithProps(std::move(props)),
+        [safety](const Value& a) { return HandleSafetyPolicy(a, safety); },
+    });
+  }
+  {
+    server.RegisterTool({
+        "samurai_host_capabilities",
+        "Inspect host NICs, RX/TX queues, HugePages, Linux capabilities (CAP_NET_RAW/CAP_BPF), RLIMIT_NOFILE, and CUDA/RDMA/VFIO accelerators.",
+        EmptyObjectSchema(),
+        [](const Value& a) { return HandleHostCapabilities(a); },
+    });
+  }
+  {
+    Value props = Value::Object();
+    props.set("client", PropStr("Optional MCP client name (default: all)."));
+    server.RegisterTool({
+        "samurai_doctor",
+        "Run native MCP doctor diagnostics on compiled binaries, hardware capabilities, and AI client registrations.",
+        SchemaWithProps(std::move(props)),
+        [](const Value& a) { return HandleDoctor(a); },
+    });
+  }
+  {
+    Value props = Value::Object();
+    props.set("target", PropStr("Target IPv4 or hostname."));
+    props.set("port", PropInt("Target TCP/UDP port (default: 80)."));
+    props.set("custom_tcp", PropBool("Resolve custom_tcp / AF_XDP wire environment."));
+    props.set("wire", PropStr("Optional wire backend (af_xdp, af_packet, dpdk, in_memory)."));
+    props.set("timeout_ms", PropInt("TCP reachability timeout in ms (100..10000, default: 1500)."));
+    props.set("allow_target", PropStr("Optional per-call target authorization."));
+    server.RegisterTool({
+        "samurai_net_preflight",
+        "Dry-run target safety validation, custom_tcp/AF_XDP route+MAC resolution, and non-blocking TCP reachability check.",
+        SchemaWithProps(std::move(props), {"target"}),
+        [safety](const Value& a) { return HandleNetPreflight(a, safety); },
+    });
+  }
+  {
+    Value props = Value::Object();
+    props.set("action", PropStr("Action: get or scale.", {"get", "scale"}));
+    props.set("kind", PropStr("Resource kind: deployment or statefulset (default: deployment).", {"deployment", "statefulset"}));
+    props.set("namespace", PropStr("Kubernetes namespace (default: default)."));
+    props.set("name", PropStr("Deployment or StatefulSet name."));
+    props.set("replicas", PropInt("Target replica count (required for scale action)."));
+    props.set("api_override", PropStr("Optional Kubernetes API base URL (e.g. http://127.0.0.1:8001)."));
+    props.set("insecure", PropBool("Skip TLS verification (dev only)."));
+    props.set("allow_target", PropStr("Optional per-call target authorization for api_override."));
+    server.RegisterTool({
+        "samurai_k8s_scale",
+        "Read or scale a Kubernetes Deployment/StatefulSet replica count via in-cluster serviceaccount or kubectl proxy api_override.",
+        SchemaWithProps(std::move(props), {"name"}),
+        [safety](const Value& a) { return HandleK8sScale(a, safety); },
+    });
+  }
+  {
+    Value props = Value::Object();
+    props.set("target", PropStr("Target UPF/EPC/SUT IPv4 or hostname."));
+    props.set("protocol", PropStr("Telco protocol: gtpu, pfcp, sctp, diameter, sip-rtp.", {"gtpu", "pfcp", "sctp", "diameter", "sip-rtp"}));
+    props.set("port", PropInt("Target port (default depends on protocol: 2152/8805/38412/3868/5060)."));
+    props.set("count", PropInt("Total packets/transactions (default: 1000)."));
+    props.set("rate", PropInt("Target rate."));
+    props.set("telco_subscribers", PropInt("Subscriber count."));
+    props.set("telco_subscriber_start", PropInt("Starting subscriber index."));
+    props.set("telco_cps", PropInt("Session setup rate (CPS)."));
+    props.set("telco_duration_ms", PropInt("Bounded run duration in ms."));
+    props.set("telco_base_ip", PropStr("Subscriber pool base IPv4."));
+    props.set("telco_gateway_ip", PropStr("Gateway / UPF peer IPv4."));
+    props.set("sctp_rate", PropInt("SCTP association/chunk rate."));
+    props.set("diameter_rate", PropInt("Diameter CCR transaction rate."));
+    props.set("sip_rate", PropInt("SIP call rate."));
+    props.set("teid_start", PropInt("GTP-U starting TEID."));
+    props.set("teid_count", PropInt("GTP-U TEID sweep count."));
+    props.set("gtpu_vlan", PropStr("QinQ / VLAN tag for GTP-U frames."));
+    props.set("gtpu_inner_proto", PropStr("GTP-U inner protocol: udp, tcp, or icmp."));
+    props.set("timeout_s", PropInt("Wall-clock timeout in seconds (default: 60)."));
+    props.set("async", PropBool("Run asynchronously and return job_id."));
+    props.set("allow_target", PropStr("Optional per-call target authorization."));
+    server.RegisterTool({
+        "samurai_telco_bench",
+        "Execute a strongly-typed 4G/5G carrier-telecom test (GTP-U, PFCP, SCTP, Diameter, SIP/RTP) with TEID and subscriber pool controls.",
+        SchemaWithProps(std::move(props), {"target"}),
+        [safety](const Value& a) { return HandleTelcoBench(a, safety); },
+    });
+  }
+  {
+    Value props = Value::Object();
+    props.set("session_id", PropStr("Autopilot session ID to explain."));
+    server.RegisterTool({
+        "samurai_autopilot_explain",
+        "Explain ClosedLoopController decisions, LeverShield interventions, and ban_pressure for an active Autopilot session.",
+        SchemaWithProps(std::move(props), {"session_id"}),
+        [&autopilot](const Value& a) { return autopilot.HandleExplain(a); },
+    });
+  }
+  {
+    Value props = Value::Object();
+    props.set("template", PropStr("Template name: auth_jwt_crud, cookie_session_flow, pagination_search, checkout_saga, health_soak."));
+    props.set("base_url", PropStr("Target base URL (default: http://127.0.0.1:8080)."));
+    props.set("vus", PropInt("Virtual users (default: 16)."));
+    props.set("duration_s", PropInt("Scenario duration in seconds (default: 15)."));
+    server.RegisterTool({
+        "samurai_scenario_templates",
+        "Generate ready-to-run Scenario JSON templates (JWT auth+CRUD, cookie session, pagination, checkout saga, health soak) verified by samurai_scenario_native.",
+        SchemaWithProps(std::move(props)),
+        [](const Value& a) { return HandleScenarioTemplates(a); },
+    });
+  }
 }
 
 void RegisterSkillsAndPrompts(McpServer& server) {
@@ -787,6 +1017,28 @@ void RegisterSkillsAndPrompts(McpServer& server) {
         {"target", "Target IPv4 or hostname.", false},
         {"protocol", "Protocol (udp, tcp, http1, http2, quic, gtpu, pfcp, sctp, diameter, sip-rtp).", false},
         {"duration_s", "Optional soak duration in seconds.", false}}},
+      {"samurai-telco-carrier", "skills/samurai-telco-carrier/SKILL.md",
+       "4G EPC / 5G UPF / CUPS, GTP-U, PFCP, SCTP, Diameter, and SIP/RTP carrier-telecom load testing & subscriber sharding.",
+       {{"protocol", "Telco protocol (gtpu, pfcp, sctp, diameter, sip-rtp).", false},
+        {"target", "Target UPF/EPC IPv4 or hostname.", false},
+        {"subscribers", "Subscriber count.", false}}},
+      {"samurai-sut-observability", "skills/samurai-sut-observability/SKILL.md",
+       "System-Under-Test Prometheus correlation, readiness waiting, KPI gate evaluation, and A/B run regression comparison.",
+       {{"prometheus_url", "Prometheus HTTP API base URL.", false},
+        {"health_url", "SUT HTTP health endpoint URL.", false}}},
+      {"samurai-k8s-cloud-scale", "skills/samurai-k8s-cloud-scale/SKILL.md",
+       "Kubernetes Deployment/StatefulSet scaling alongside distributed Samurai worker clusters.",
+       {{"namespace", "Kubernetes namespace.", false},
+        {"name", "Deployment or StatefulSet name.", false},
+        {"replicas", "Desired replica count.", false}}},
+      {"samurai-preflight-diagnostics", "skills/samurai-preflight-diagnostics/SKILL.md",
+       "Host NIC/queue/HugePage/capability inspection, doctor checks, and dry-run network preflight.",
+       {{"target", "Target IPv4 or hostname for preflight.", false},
+        {"port", "Target TCP/UDP port.", false}}},
+      {"samurai-telemetry-audit", "skills/samurai-telemetry-audit/SKILL.md",
+       "IPFIX (v10) / NetFlow v9 flow telemetry validation, SHA-256 RBAC audit chain verification, and safety policy inspection.",
+       {{"collector_ip", "IPFIX/NetFlow collector IPv4.", false},
+        {"audit_path", "Path to RBAC audit JSONL file.", false}}},
   };
 
   for (const auto& s : kSkills) {

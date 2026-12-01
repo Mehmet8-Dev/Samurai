@@ -120,15 +120,15 @@ int main() {
     Check(line.has_value(), "tools/list returns response");
     const auto p = Parse(*line);
     const Value* tools = p.value.find("result")->find("tools");
-    Check(tools && tools->is_array() && tools->elements().size() == 25,
-          "tools/list returns 25 registered tools");
+    Check(tools && tools->is_array() && tools->elements().size() == 41,
+          "tools/list returns 41 registered tools");
 
     const auto rline = server.HandleLine(
         R"({"jsonrpc":"2.0","id":201,"method":"resources/list","params":{}})");
     const auto rp = Parse(*rline);
     const Value* resources = rp.value.find("result")->find("resources");
-    Check(resources && resources->is_array() && resources->elements().size() == 5,
-          "resources/list returns 5 skill resources");
+    Check(resources && resources->is_array() && resources->elements().size() == 10,
+          "resources/list returns 10 skill resources");
 
     const struct SkillCheck {
       const char* slug;
@@ -139,6 +139,11 @@ int main() {
         {"samurai-autopilot-rl", "0.2–3600s"},
         {"samurai-scenario-author", "expected_status"},
         {"samurai-hardware-dataplane", "custom_tcp_wire"},
+        {"samurai-telco-carrier", "samurai_telco_bench"},
+        {"samurai-sut-observability", "samurai_sut_probe"},
+        {"samurai-k8s-cloud-scale", "samurai_k8s_scale"},
+        {"samurai-preflight-diagnostics", "samurai_host_capabilities"},
+        {"samurai-telemetry-audit", "samurai_ipfix_probe"},
     };
     for (const auto& sc : kSkillChecks) {
       const std::string req = std::string(
@@ -158,8 +163,8 @@ int main() {
         R"({"jsonrpc":"2.0","id":203,"method":"prompts/list","params":{}})");
     const auto pp = Parse(*pline);
     const Value* prompts = pp.value.find("result")->find("prompts");
-    Check(prompts && prompts->is_array() && prompts->elements().size() == 5,
-          "prompts/list returns 5 skill prompts");
+    Check(prompts && prompts->is_array() && prompts->elements().size() == 10,
+          "prompts/list returns 10 skill prompts");
     bool all_prompts_have_args = (prompts && prompts->is_array() && !prompts->elements().empty());
     if (prompts && prompts->is_array()) {
       for (const auto& pr : prompts->elements()) {
@@ -1311,6 +1316,119 @@ int main() {
     unlimited.max_packet_count = 0;
     Check(samurai::mcp::ValidateMcpPacketCount(4294967295LL, unlimited, &cerr),
           "max_packet_count=0 permits full uint32 count");
+  }
+
+  // Extended tools verification (KPI, Compare, IPFIX, Safety, Host, Doctor, Preflight, Templates, JobList, Explain, Fail-closed gates)
+  {
+    auto call_tool = [&](int id, const std::string& name, const std::string& args_json) -> Value {
+      const std::string req =
+          std::string(R"({"jsonrpc":"2.0","id":)") + std::to_string(id) +
+          R"(,"method":"tools/call","params":{"name":")" + name +
+          R"(","arguments":)" + args_json + "}}";
+      const auto line = server.HandleLine(req);
+      Check(line.has_value(), (name + " returns response").c_str());
+      const auto parsed = Parse(*line);
+      return parsed.value;
+    };
+
+    // samurai_evaluate_kpi
+    {
+      auto r = call_tool(901, "samurai_evaluate_kpi",
+                         R"({"stats":{"rate_accuracy_pct":99.5,"wire_loss_est_pct":0.05,"errors":0,"sent":50000},"thresholds":{"min_rate_accuracy_pct":95.0,"max_wire_loss_pct":1.0,"max_errors":10,"min_sent":1000}})");
+      const Value* res = r.find("result");
+      Check(res && !res->find("isError")->as_bool(true), "samurai_evaluate_kpi passes valid stats");
+    }
+
+    // samurai_compare_runs
+    {
+      auto r = call_tool(902, "samurai_compare_runs",
+                         R"({"baseline":{"actual_rps":10000,"latency_p99_ms":10.0,"errors":0},"candidate":{"actual_rps":12000,"latency_p99_ms":8.0,"errors":0}})");
+      const Value* res = r.find("result");
+      Check(res && !res->find("isError")->as_bool(true), "samurai_compare_runs succeeds on improved candidate");
+    }
+
+    // samurai_ipfix_probe (packet build without UDP send)
+    {
+      auto r = call_tool(903, "samurai_ipfix_probe", R"({"send_udp":false})");
+      const Value* res = r.find("result");
+      Check(res && !res->find("isError")->as_bool(true), "samurai_ipfix_probe builds IPFIX packet");
+    }
+
+    // samurai_safety_policy
+    {
+      auto r = call_tool(904, "samurai_safety_policy", R"({})");
+      const Value* res = r.find("result");
+      Check(res && !res->find("isError")->as_bool(true), "samurai_safety_policy returns active policy");
+    }
+
+    // samurai_host_capabilities
+    {
+      auto r = call_tool(905, "samurai_host_capabilities", R"({})");
+      const Value* res = r.find("result");
+      Check(res && !res->find("isError")->as_bool(true), "samurai_host_capabilities returns host NIC/cap info");
+    }
+
+    // samurai_doctor
+    {
+      auto r = call_tool(906, "samurai_doctor", R"({"client":"all"})");
+      const Value* res = r.find("result");
+      Check(res && !res->find("isError")->as_bool(true), "samurai_doctor succeeds");
+    }
+
+    // samurai_net_preflight (loopback dry-run)
+    {
+      auto r = call_tool(907, "samurai_net_preflight", R"({"target":"127.0.0.1","port":9,"timeout_ms":100})");
+      const Value* res = r.find("result");
+      Check(res && !res->find("isError")->as_bool(true), "samurai_net_preflight completes loopback dry-run");
+    }
+
+    // samurai_scenario_templates
+    {
+      auto r = call_tool(908, "samurai_scenario_templates", R"({"template":"auth_jwt_crud"})");
+      const Value* res = r.find("result");
+      Check(res && !res->find("isError")->as_bool(true), "samurai_scenario_templates compiles auth_jwt_crud");
+    }
+
+    // samurai_job_list
+    {
+      auto r = call_tool(909, "samurai_job_list", R"({"limit":10})");
+      const Value* res = r.find("result");
+      Check(res && !res->find("isError")->as_bool(true), "samurai_job_list succeeds");
+    }
+
+    // Fail-closed checks on public targets for new tools
+    {
+      auto r1 = call_tool(910, "samurai_sut_probe",
+                          R"({"prometheus_url":"http://8.8.8.8:9090","latency_p99_query":"up"})");
+      Check(r1.find("result") && r1.find("result")->find("isError")->as_bool(false),
+            "samurai_sut_probe blocks public IP fail-closed");
+
+      auto r2 = call_tool(911, "samurai_telco_bench",
+                          R"({"target":"8.8.8.8","protocol":"gtpu"})");
+      Check(r2.find("result") && r2.find("result")->find("isError")->as_bool(false),
+            "samurai_telco_bench blocks public IP fail-closed");
+
+      auto r3 = call_tool(912, "samurai_k8s_scale",
+                          R"({"name":"web","api_override":"http://8.8.8.8:8001"})");
+      Check(r3.find("result") && r3.find("result")->find("isError")->as_bool(false),
+            "samurai_k8s_scale blocks public api_override fail-closed");
+
+      auto r4 = call_tool(913, "samurai_cluster_events",
+                          R"({"host":"8.8.8.8"})");
+      Check(r4.find("result") && r4.find("result")->find("isError")->as_bool(false),
+            "samurai_cluster_events blocks public host fail-closed");
+    }
+
+    // samurai_autopilot_explain
+    {
+      auto cr = call_tool(914, "samurai_autopilot_create", R"({"strategy":"aimd","initial_rps":100})");
+      const Value* ctxt = cr.find("result")->find("content")->elements()[0].find("text");
+      auto cp = Parse(ctxt->as_string());
+      const std::string sid = cp.value.find("session_id")->as_string();
+      auto ex = call_tool(915, "samurai_autopilot_explain", std::string(R"({"session_id":")") + sid + R"("})");
+      Check(ex.find("result") && !ex.find("result")->find("isError")->as_bool(true),
+            "samurai_autopilot_explain returns session explanation");
+    }
   }
 
   if (g_failures > 0) {

@@ -838,6 +838,40 @@ ToolResult HandleJobStatus(const Value& args) {
   return MakeToolSuccess(std::move(out));
 }
 
+ToolResult HandleJobList(const Value& args) {
+  auto& reg = GetJobRegistry();
+  const std::string status_filter =
+      args.find("status") && args.find("status")->is_string() ? args.find("status")->as_string() : "";
+  const std::string tool_filter =
+      args.find("tool_name") && args.find("tool_name")->is_string() ? args.find("tool_name")->as_string() : "";
+  std::size_t limit = 100;
+  if (const Value* v = args.find("limit"); v && v->is_number()) {
+    std::int64_t l = v->as_int(100);
+    if (l >= 1 && l <= 1000) limit = static_cast<std::size_t>(l);
+  }
+
+  std::lock_guard<std::mutex> lock(reg.mu);
+  Value arr = Value::Array();
+  int running_count = 0;
+  for (auto it = reg.order.rbegin(); it != reg.order.rend(); ++it) {
+    auto jit = reg.jobs.find(*it);
+    if (jit == reg.jobs.end()) continue;
+    const auto& rec = *jit->second;
+    if (rec.status == "running") ++running_count;
+    if (!status_filter.empty() && rec.status != status_filter) continue;
+    if (!tool_filter.empty() && rec.tool != tool_filter) continue;
+    if (arr.elements().size() < limit) {
+      arr.push_back(JobSnapshotJson(rec, false));
+    }
+  }
+  Value out = Value::Object();
+  out.set("running_count", Value::Int(running_count));
+  out.set("matched_count", Value::Int(static_cast<std::int64_t>(arr.elements().size())));
+  out.set("total_jobs", Value::Int(static_cast<std::int64_t>(reg.jobs.size())));
+  out.set("jobs", std::move(arr));
+  return MakeToolSuccess(std::move(out));
+}
+
 ToolResult HandleJobStop(const Value& args) {
   const std::string jid = args.find("job_id") && args.find("job_id")->is_string()
                               ? args.find("job_id")->as_string()

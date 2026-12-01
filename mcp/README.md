@@ -4,7 +4,7 @@ A **100% native C++17, zero-Python, modular Model Context Protocol (MCP) server*
 
 Links directly against `samurai_core` (native JSON + `ValidateTargetSafety`), `samurai_control` (`ClosedLoopController`, **Mahoraga `RlPolicy`** SRLP MLP & RL² GRU, `LeverShield`, `RlExploreConfig`, `SplitJobToShards`, `SplitTelcoSubscribers`, `AutoscaleController`), and `samurai_scenario` (`parse_spec`, `build_worker_session_plans_native`, `evaluate_sla_native`).
 
-Exposes **25 native tools**, **5 MCP Skill Resources (`samurai://skills/...`)**, and **5 MCP Workflow Prompts** over stdio JSON-RPC 2.0 — enabling Claude Code, Cursor, Codex, Antigravity, and autonomous RL agents to execute live tests against authorized target servers across all 10 workers (L4, L7/TLS/H2/QUIC, GPU BAR1 P2P, 4G/5G Telco CUPS, IPFIX), discover/provision/scale cluster nodes, dispatch distributed multi-worker jobs, run Scenario Engine journeys, discover Docker/OpenAPI services, manage async soak jobs, and drive Closed-Loop Autopilot runs.
+Exposes **41 native tools**, **10 MCP Skill Resources (`samurai://skills/...`)**, and **10 MCP Workflow Prompts** over stdio JSON-RPC 2.0 — enabling Claude Code, Cursor, Codex, Antigravity, and autonomous RL agents to execute live tests against authorized target servers across all 10 workers (L4, L7/TLS/H2/QUIC, GPU BAR1 P2P, 4G/5G Telco CUPS, IPFIX), discover/provision/scale cluster nodes, dispatch distributed multi-worker jobs, run Scenario Engine journeys, discover Docker/OpenAPI services, manage async soak jobs, and drive Closed-Loop Autopilot runs.
 
 ---
 
@@ -83,7 +83,7 @@ claude mcp add samurai -- docker run -i --rm --network host samurai:local samura
 
 ---
 
-## All 25 Native MCP Tools
+## All 41 Native MCP Tools
 
 ### Dataplane, Live Target Testing, Benchmarks & RFC Compliance (6 Tools)
 | Tool | Purpose |
@@ -128,13 +128,33 @@ claude mcp add samurai -- docker run -i --rm --network host samurai:local samura
 | :--- | :--- |
 | `samurai_discover_apis` | Fail-closed Docker container/port discovery, HTTP/OpenAPI probing, and Scenario JSON skeleton synthesis |
 | `samurai_job_status` | Inspects status, elapsed time, and final telemetry/report of async soak jobs (`async: true`) |
+| `samurai_job_list` | Lists and filters active and historical async soak jobs (`status`, `tool_name`, `limit`) |
 | `samurai_job_stop` | Gracefully stops a running async soak job (`SIGTERM`/`SIGKILL`) and returns final captured state |
+
+### SUT Observability, KPI Gates, Diagnostics, K8s, Telco & Audit (14 Tools)
+| Tool | Purpose |
+| :--- | :--- |
+| `samurai_sut_probe` | Queries SUT Prometheus `/api/v1/query` instant metrics (`cpu_pct`, `p99_latency`, pool usage) |
+| `samurai_sut_wait_healthy` | Polls an HTTP health endpoint and/or PromQL threshold until the SUT is healthy |
+| `samurai_evaluate_kpi` | Evaluates native `KpiThresholds` against a `RunStats` object (`Pass/Fail`) |
+| `samurai_compare_runs` | Compares baseline vs candidate runs across RPS, latency, errors, and wire loss |
+| `samurai_ipfix_probe` | Builds/validates IPFIX v10 or NetFlow v9 template + flow packets via `samurai_telemetry` |
+| `samurai_audit_verify` | Verifies tamper-evident SHA-256 chained RBAC audit logs (`RbacAuditLog::Verify`) |
+| `samurai_safety_policy` | Inspects active fail-closed `SafetyConfig` boundaries and allowed workers/protocols |
+| `samurai_host_capabilities` | Inspects NICs, RX/TX queues, HugePages, Linux capabilities (`CAP_NET_RAW`/`CAP_BPF`), `RLIMIT_NOFILE`, CUDA/RDMA |
+| `samurai_doctor` | Runs native MCP doctor diagnostics on compiled binaries and client registrations |
+| `samurai_net_preflight` | Dry-run safety validation, `ResolveCustomTcpEnv` route/MAC resolution, and TCP reachability check |
+| `samurai_k8s_scale` | Reads or scales Kubernetes `Deployment`/`StatefulSet` replicas via `k8s_client` |
+| `samurai_cluster_events` | Queries `samurai_master` `/v1/cluster/events` and `/metrics` |
+| `samurai_telco_bench` | Strongly-typed 4G/5G Telco runner (`gtpu`, `pfcp`, `sctp`, `diameter`, `sip-rtp`) |
+| `samurai_autopilot_explain` | Explains `ClosedLoopController` decisions, `LeverShield` interventions, and `ban_pressure` |
+| `samurai_scenario_templates` | Generates ready-to-run Scenario JSON templates verified by `samurai_scenario_native` |
 
 ---
 
 ## Portable Agent Skills (Exposed via MCP `resources/*` & `prompts/*`)
 
-All 5 skills are served automatically over MCP (`samurai://skills/<name>`) and stored under `skills/`:
+All 10 skills are served automatically over MCP (`samurai://skills/<name>`) and stored under `skills/`:
 
 | Skill URI | File | Scope |
 | :--- | :--- | :--- |
@@ -143,3 +163,8 @@ All 5 skills are served automatically over MCP (`samurai://skills/<name>`) and s
 | `samurai://skills/samurai-autopilot-rl` | [`skills/samurai-autopilot-rl/SKILL.md`](../skills/samurai-autopilot-rl/SKILL.md) | Closed-Loop AIMD/BinSearch/Mahoraga RL, SRLP policies & `LeverShield` |
 | `samurai://skills/samurai-scenario-author` | [`skills/samurai-scenario-author/SKILL.md`](../skills/samurai-scenario-author/SKILL.md) | Multi-step Web/Mobile persona scenarios, token capture & SLA checks |
 | `samurai://skills/samurai-hardware-dataplane` | [`skills/samurai-hardware-dataplane/SKILL.md`](../skills/samurai-hardware-dataplane/SKILL.md) | Complete 10-worker catalog (`cpu`, `afpacket`, `afxdp`, `dpdk`, `gpu`, `doca`, `l7`, `scenario`, `telco`, `defense`) |
+| `samurai://skills/samurai-telco-carrier` | [`skills/samurai-telco-carrier/SKILL.md`](../skills/samurai-telco-carrier/SKILL.md) | 4G EPC / 5G UPF / CUPS, GTP-U, PFCP, SCTP, Diameter & SIP/RTP |
+| `samurai://skills/samurai-sut-observability` | [`skills/samurai-sut-observability/SKILL.md`](../skills/samurai-sut-observability/SKILL.md) | Prometheus correlation, readiness waiting, KPI gates & run comparison |
+| `samurai://skills/samurai-k8s-cloud-scale` | [`skills/samurai-k8s-cloud-scale/SKILL.md`](../skills/samurai-k8s-cloud-scale/SKILL.md) | Kubernetes Deployment/StatefulSet scaling & cluster events |
+| `samurai://skills/samurai-preflight-diagnostics` | [`skills/samurai-preflight-diagnostics/SKILL.md`](../skills/samurai-preflight-diagnostics/SKILL.md) | Host NIC/HugePage/capability inspection, `doctor` & network preflight |
+| `samurai://skills/samurai-telemetry-audit` | [`skills/samurai-telemetry-audit/SKILL.md`](../skills/samurai-telemetry-audit/SKILL.md) | IPFIX/NetFlow v9 probe, RBAC SHA-256 audit verification & safety policy |

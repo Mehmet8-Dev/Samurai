@@ -36,6 +36,7 @@ class AutopilotManager {
   ToolResult HandleStep(const samurai::core::json::Value& args);
   ToolResult HandleRunWindow(const samurai::core::json::Value& args, const SafetyConfig& safety);
   ToolResult HandleStatus(const samurai::core::json::Value& args);
+  ToolResult HandleExplain(const samurai::core::json::Value& args);
   ToolResult HandleReset(const samurai::core::json::Value& args);
 
  private:

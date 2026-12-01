@@ -23,6 +23,11 @@ set(SAMURAI_SKILL_INPUTS
   "${SAMURAI_SKILLS_ROOT}/samurai-autopilot-rl/SKILL.md"
   "${SAMURAI_SKILLS_ROOT}/samurai-scenario-author/SKILL.md"
   "${SAMURAI_SKILLS_ROOT}/samurai-hardware-dataplane/SKILL.md"
+  "${SAMURAI_SKILLS_ROOT}/samurai-telco-carrier/SKILL.md"
+  "${SAMURAI_SKILLS_ROOT}/samurai-sut-observability/SKILL.md"
+  "${SAMURAI_SKILLS_ROOT}/samurai-k8s-cloud-scale/SKILL.md"
+  "${SAMURAI_SKILLS_ROOT}/samurai-preflight-diagnostics/SKILL.md"
+  "${SAMURAI_SKILLS_ROOT}/samurai-telemetry-audit/SKILL.md"
 )
 add_custom_command(
   OUTPUT "${SAMURAI_EMBEDDED_SKILLS_HPP}"
@@ -46,11 +51,20 @@ add_library(
   scenario_tools.cpp
   cluster_tools.cpp
   discovery_tools.cpp
+  observability_tools.cpp
+  diagnostics_tools.cpp
+  extended_tools.cpp
+  ../cli/kpi_gate.cpp
   tool_registry.cpp
   "${SAMURAI_EMBEDDED_SKILLS_HPP}"
 )
-target_include_directories(samurai_mcp_lib PUBLIC ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_BINARY_DIR})
-target_link_libraries(samurai_mcp_lib PUBLIC samurai_core samurai_control samurai_scenario samurai_mcp_setup)
+target_include_directories(samurai_mcp_lib PUBLIC
+  ${CMAKE_CURRENT_SOURCE_DIR}
+  ${CMAKE_CURRENT_BINARY_DIR}
+  ${CMAKE_CURRENT_SOURCE_DIR}/../orchestrator
+  ${CMAKE_CURRENT_SOURCE_DIR}/../zmq/daemon
+)
+target_link_libraries(samurai_mcp_lib PUBLIC samurai_core samurai_control samurai_scenario samurai_telemetry samurai_mcp_setup)
 
 # Native stdio MCP server binary (`samurai_mcp`).
 add_executable(samurai_mcp main.cpp)

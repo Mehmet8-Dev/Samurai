@@ -11,6 +11,11 @@ set(_slugs
   "samurai-autopilot-rl"
   "samurai-scenario-author"
   "samurai-hardware-dataplane"
+  "samurai-telco-carrier"
+  "samurai-sut-observability"
+  "samurai-k8s-cloud-scale"
+  "samurai-preflight-diagnostics"
+  "samurai-telemetry-audit"
 )
 
 set(_out "#pragma once\n\n")

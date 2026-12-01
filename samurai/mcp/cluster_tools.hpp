@@ -38,6 +38,9 @@ class ClusterManager {
   // Live service/node/worker/shard discovery against samurai_master (:8089).
   ToolResult HandleDiscover(const samurai::core::json::Value& args, const SafetyConfig& safety) const;
 
+  // Query samurai_master /v1/cluster/events and /metrics.
+  ToolResult HandleEvents(const samurai::core::json::Value& args, const SafetyConfig& safety) const;
+
   // Add new worker node(s) to the cluster via POST /v1/cluster/provision.
   ToolResult HandleProvisionNode(const samurai::core::json::Value& args, const SafetyConfig& safety) const;
 
