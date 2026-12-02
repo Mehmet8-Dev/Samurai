@@ -67,7 +67,25 @@ def test_cpp_mcp_initialize_and_tools_list() -> None:
         "samurai_discover_apis",
         "samurai_job_status",
         "samurai_job_stop",
+        "samurai_rl_list_policies",
+        "samurai_rl_memory_inspect",
+        "samurai_rl_policy_eval",
+        "samurai_autopilot_novelty_probe",
+        "samurai_gpu_inspect",
+        "samurai_xdp_inspect",
+        "samurai_config_inspect",
+        "samurai_config_generate",
+        "samurai_auth_jwt",
+        "samurai_curve_keygen",
+        "samurai_audit_query",
+        "samurai_cluster_ha_status",
+        "samurai_target_fingerprint",
+        "samurai_scenario_validate_save",
+        "samurai_telemetry_metrics",
+        "samurai_report_generate",
     }.issubset(tool_names)
+    assert len(tool_names) == 57
+    assert all("annotations" in t for t in responses[1]["result"]["tools"])
 
 
 def test_cpp_mcp_list_workers_and_profiles() -> None:
@@ -272,8 +290,8 @@ def test_cpp_mcp_skills_resources_and_cluster_planning() -> None:
             },
         ]
     )
-    assert len(responses[0]["result"]["resources"]) == 5
-    assert len(responses[1]["result"]["prompts"]) == 5
+    assert len(responses[0]["result"]["resources"]) == 16
+    assert len(responses[1]["result"]["prompts"]) == 16
     skill_text = responses[2]["result"]["contents"][0]["text"]
     assert "samurai_afxdp_worker" in skill_text
 

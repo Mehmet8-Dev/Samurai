@@ -22,5 +22,7 @@ ToolResult HandleCompareRuns(const samurai::core::json::Value& args);
 ToolResult HandleIpfixProbe(const samurai::core::json::Value& args, const SafetyConfig& safety);
 ToolResult HandleAuditVerify(const samurai::core::json::Value& args);
 ToolResult HandleSafetyPolicy(const samurai::core::json::Value& args, const SafetyConfig& safety);
+ToolResult HandleTelemetryMetrics(const samurai::core::json::Value& args, const SafetyConfig& safety);
+ToolResult HandleReportGenerate(const samurai::core::json::Value& args);
 
 }  // namespace samurai::mcp

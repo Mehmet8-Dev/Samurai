@@ -120,15 +120,36 @@ int main() {
     Check(line.has_value(), "tools/list returns response");
     const auto p = Parse(*line);
     const Value* tools = p.value.find("result")->find("tools");
-    Check(tools && tools->is_array() && tools->elements().size() == 41,
-          "tools/list returns 41 registered tools");
+    Check(tools && tools->is_array() && tools->elements().size() == 57,
+          "tools/list returns 57 registered tools");
+
+    bool all_have_annotations = (tools && tools->is_array() && !tools->elements().empty());
+    if (tools && tools->is_array()) {
+      for (const auto& t : tools->elements()) {
+        const Value* ann = t.find("annotations");
+        if (!ann || !ann->is_object() || ann->find("readOnlyHint") == nullptr ||
+            ann->find("destructiveHint") == nullptr || ann->find("idempotentHint") == nullptr ||
+            ann->find("openWorldHint") == nullptr) {
+          all_have_annotations = false;
+          break;
+        }
+      }
+    }
+    Check(all_have_annotations, "tools/list emits MCP annotations for every tool");
 
     const auto rline = server.HandleLine(
         R"({"jsonrpc":"2.0","id":201,"method":"resources/list","params":{}})");
     const auto rp = Parse(*rline);
     const Value* resources = rp.value.find("result")->find("resources");
-    Check(resources && resources->is_array() && resources->elements().size() == 10,
-          "resources/list returns 10 skill resources");
+    Check(resources && resources->is_array() && resources->elements().size() == 16,
+          "resources/list returns 16 skill resources");
+
+    const auto rtline = server.HandleLine(
+        R"({"jsonrpc":"2.0","id":204,"method":"resources/templates/list","params":{}})");
+    const auto rtp = Parse(*rtline);
+    const Value* rtemplates = rtp.value.find("result")->find("resourceTemplates");
+    Check(rtemplates && rtemplates->is_array() && rtemplates->elements().size() == 4,
+          "resources/templates/list returns 4 dynamic resource templates");
 
     const struct SkillCheck {
       const char* slug;
@@ -144,6 +165,12 @@ int main() {
         {"samurai-k8s-cloud-scale", "samurai_k8s_scale"},
         {"samurai-preflight-diagnostics", "samurai_host_capabilities"},
         {"samurai-telemetry-audit", "samurai_ipfix_probe"},
+        {"samurai-rl-continual-memory", "samurai_rl_list_policies"},
+        {"samurai-gpu-kernel-bypass", "samurai_gpu_inspect"},
+        {"samurai-waf-evasion-lab", "samurai_target_fingerprint"},
+        {"samurai-config-tuning", "samurai_config_inspect"},
+        {"samurai-cluster-security-ha", "samurai_auth_jwt"},
+        {"samurai-regression-reporting", "samurai_report_generate"},
     };
     for (const auto& sc : kSkillChecks) {
       const std::string req = std::string(
@@ -163,8 +190,8 @@ int main() {
         R"({"jsonrpc":"2.0","id":203,"method":"prompts/list","params":{}})");
     const auto pp = Parse(*pline);
     const Value* prompts = pp.value.find("result")->find("prompts");
-    Check(prompts && prompts->is_array() && prompts->elements().size() == 10,
-          "prompts/list returns 10 skill prompts");
+    Check(prompts && prompts->is_array() && prompts->elements().size() == 16,
+          "prompts/list returns 16 skill prompts");
     bool all_prompts_have_args = (prompts && prompts->is_array() && !prompts->elements().empty());
     if (prompts && prompts->is_array()) {
       for (const auto& pr : prompts->elements()) {
@@ -1419,15 +1446,179 @@ int main() {
             "samurai_cluster_events blocks public host fail-closed");
     }
 
-    // samurai_autopilot_explain
+    // samurai_autopilot_explain + dynamic resource template read
     {
-      auto cr = call_tool(914, "samurai_autopilot_create", R"({"strategy":"aimd","initial_rps":100})");
+      auto cr = call_tool(914, "samurai_autopilot_create",
+                          R"({"strategy":"aimd","initial_rps":100,"novelty":true,"novelty_warmup_windows":0,"online_adapt":true})");
       const Value* ctxt = cr.find("result")->find("content")->elements()[0].find("text");
       auto cp = Parse(ctxt->as_string());
       const std::string sid = cp.value.find("session_id")->as_string();
       auto ex = call_tool(915, "samurai_autopilot_explain", std::string(R"({"session_id":")") + sid + R"("})");
       Check(ex.find("result") && !ex.find("result")->find("isError")->as_bool(true),
             "samurai_autopilot_explain returns session explanation");
+
+      // Dynamic resources/read via samurai://autopilot/{session_id}
+      const std::string dyn_req = std::string(
+          R"({"jsonrpc":"2.0","id":916,"method":"resources/read","params":{"uri":"samurai://autopilot/)") +
+          sid + R"("}})";
+      const auto dyn_resp = Parse(*server.HandleLine(dyn_req));
+      const Value* dyn_c = dyn_resp.value.find("result") ? dyn_resp.value.find("result")->find("contents") : nullptr;
+      Check(dyn_c && dyn_c->is_array() && !dyn_c->elements().empty() &&
+                dyn_c->elements()[0].find("text")->as_string().find(sid) != std::string::npos,
+            "resources/read resolves samurai://autopilot/{session_id} dynamically");
+
+      // samurai_autopilot_novelty_probe (simulate silent-success-loss)
+      auto np = call_tool(917, "samurai_autopilot_novelty_probe",
+                          std::string(R"({"session_id":")") + sid +
+                              R"(","success_ratio":0.10,"rate_limited_ratio":0.0,"overload_ratio":0.0,"novelty_warmup_windows":0})");
+      const Value* nptxt = np.find("result")->find("content")->elements()[0].find("text");
+      auto npp = Parse(nptxt->as_string());
+      Check(npp.value.find("novelty") && npp.value.find("novelty")->find("novel")->as_bool(false),
+            "samurai_autopilot_novelty_probe detects unexplained silent-success-loss");
+    }
+
+    // New RL, Hardware, Config, Security, Fingerprint, Scenario Save/Diff, Telemetry & Report tools
+    {
+      // 1. samurai_rl_list_policies
+      auto rl_list = call_tool(920, "samurai_rl_list_policies", R"({})");
+      Check(rl_list.find("result") && !rl_list.find("result")->find("isError")->as_bool(true),
+            "samurai_rl_list_policies succeeds");
+
+      // 2. samurai_rl_memory_inspect (write temp VariantMemory + BanMemory, inspect, then delete_key)
+      const std::string vm_path = "/tmp/samurai_mcp_test_variant_mem.json";
+      const std::string bm_path = "/tmp/samurai_mcp_test_ban_mem.json";
+      {
+        std::ofstream vf(vm_path);
+        vf << R"({"127.0.0.1:8080":[0.95,0.02,0.88,0.75,0.60]})";
+        std::ofstream bf(bm_path);
+        bf << R"({"127.0.0.1:8080":0.42})";
+      }
+      auto mem_r = call_tool(921, "samurai_rl_memory_inspect",
+                             std::string(R"({"target_key":"127.0.0.1:8080","variant_memory_path":")") + vm_path +
+                                 R"(","ban_memory_path":")" + bm_path + R"("})");
+      Check(mem_r.find("result") && !mem_r.find("result")->find("isError")->as_bool(true),
+            "samurai_rl_memory_inspect reads variant & ban memory");
+      auto mem_del = call_tool(922, "samurai_rl_memory_inspect",
+                               std::string(R"({"action":"delete_key","target_key":"127.0.0.1:8080","variant_memory_path":")") +
+                                   vm_path + R"("})");
+      Check(mem_del.find("result") && !mem_del.find("result")->find("isError")->as_bool(true),
+            "samurai_rl_memory_inspect deletes target_key cleanly");
+      std::remove(vm_path.c_str());
+      std::remove(bm_path.c_str());
+
+      // 3. samurai_rl_policy_eval (if mahoraga-rl2.srlp exists on disk)
+      if (std::filesystem::exists("artifacts/rl/mahoraga-rl2.srlp")) {
+        auto ev_r = call_tool(923, "samurai_rl_policy_eval",
+                              R"({"policy_path":"mahoraga-rl2.srlp","windows":[{"rps":200,"error_pct":0.0},{"rps":500,"error_pct":5.0,"rate_limited_ratio":0.2}]})");
+        Check(ev_r.find("result") && !ev_r.find("result")->find("isError")->as_bool(true),
+              "samurai_rl_policy_eval runs RL^2 GRU dry-run");
+        const auto dyn_pol = Parse(*server.HandleLine(
+            R"({"jsonrpc":"2.0","id":924,"method":"resources/read","params":{"uri":"samurai://rl-policies/mahoraga-rl2"}})"));
+        Check(dyn_pol.value.find("result") != nullptr,
+              "resources/read resolves samurai://rl-policies/mahoraga-rl2");
+      }
+
+      // 4. samurai_gpu_inspect & samurai_xdp_inspect
+      auto gpu_r = call_tool(925, "samurai_gpu_inspect", R"({})");
+      Check(gpu_r.find("result") && !gpu_r.find("result")->find("isError")->as_bool(true),
+            "samurai_gpu_inspect succeeds");
+      auto xdp_r = call_tool(926, "samurai_xdp_inspect", R"({"target":"127.0.0.1","port":80})");
+      Check(xdp_r.find("result") && !xdp_r.find("result")->find("isError")->as_bool(true),
+            "samurai_xdp_inspect succeeds on loopback");
+
+      // 5. samurai_config_inspect & samurai_config_generate
+      auto cfg_i = call_tool(927, "samurai_config_inspect", R"({})");
+      Check(cfg_i.find("result") && !cfg_i.find("result")->find("isError")->as_bool(true),
+            "samurai_config_inspect succeeds");
+      const std::string cfg_out = "/tmp/samurai_mcp_test_gen.conf";
+      auto cfg_g = call_tool(928, "samurai_config_generate",
+                             std::string(R"({"profile":"af_packet","iface":"lo","write":true,"output_path":")") +
+                                 cfg_out + R"("})");
+      Check(cfg_g.find("result") && !cfg_g.find("result")->find("isError")->as_bool(true),
+            "samurai_config_generate writes valid samurai.conf");
+      std::remove(cfg_out.c_str());
+
+      // 6. samurai_auth_jwt (encode + verify)
+      auto jwt_enc = call_tool(929, "samurai_auth_jwt",
+                               R"({"action":"encode","secret":"test-jwt-secret-123","role":"operator","tenant_namespace":"team-a","ttl_s":600})");
+      Check(jwt_enc.find("result") && !jwt_enc.find("result")->find("isError")->as_bool(true),
+            "samurai_auth_jwt encodes HS256 JWT");
+      const auto jwt_p = Parse(jwt_enc.find("result")->find("content")->elements()[0].find("text")->as_string());
+      const std::string tok = jwt_p.value.find("token")->as_string();
+      auto jwt_ver = call_tool(930, "samurai_auth_jwt",
+                               std::string(R"({"action":"verify","secret":"test-jwt-secret-123","token":")") + tok + R"("})");
+      const auto jvp = Parse(jwt_ver.find("result")->find("content")->elements()[0].find("text")->as_string());
+      Check(jvp.value.find("valid") && jvp.value.find("valid")->as_bool(false),
+            "samurai_auth_jwt verifies minted HS256 JWT");
+
+      // 7. samurai_curve_keygen
+      auto curve_r = call_tool(931, "samurai_curve_keygen", R"({"action":"generate"})");
+      if (curve_r.find("result") && !curve_r.find("result")->find("isError")->as_bool(true)) {
+        const auto ckp = Parse(curve_r.find("result")->find("content")->elements()[0].find("text")->as_string());
+        const std::string sk = ckp.value.find("secret_key")->as_string();
+        const std::string pk = ckp.value.find("public_key")->as_string();
+        auto curve_d = call_tool(932, "samurai_curve_keygen",
+                                 std::string(R"({"action":"derive_public","secret_key":")") + sk + R"("})");
+        const auto cdp = Parse(curve_d.find("result")->find("content")->elements()[0].find("text")->as_string());
+        Check(cdp.value.find("public_key")->as_string() == pk,
+              "samurai_curve_keygen derives matching Z85 public key");
+      }
+
+      // 8. samurai_audit_query (create valid chain via RbacAuditLog or test missing file rejection)
+      auto aud_miss = call_tool(933, "samurai_audit_query", R"({"path":"/tmp/nonexistent_samurai_audit_999.jsonl"})");
+      Check(aud_miss.find("result") && aud_miss.find("result")->find("isError")->as_bool(false),
+            "samurai_audit_query returns error on missing audit file");
+
+      // 9. samurai_cluster_ha_status (static + file + fail-closed redis)
+      auto ha_st = call_tool(934, "samurai_cluster_ha_status",
+                             R"({"backend":"static","node_id":"master-1","peers":"master-2,master-3"})");
+      Check(ha_st.find("result") && !ha_st.find("result")->find("isError")->as_bool(true),
+            "samurai_cluster_ha_status succeeds for static backend");
+      auto ha_rd_block = call_tool(935, "samurai_cluster_ha_status",
+                                   R"({"backend":"redis","redis_url":"redis://8.8.8.8:6379/0"})");
+      Check(ha_rd_block.find("result") && ha_rd_block.find("result")->find("isError")->as_bool(false),
+            "samurai_cluster_ha_status blocks public redis host fail-closed");
+
+      // 10. samurai_target_fingerprint (fail-closed public block)
+      auto fp_blk = call_tool(936, "samurai_target_fingerprint", R"({"target":"8.8.8.8","port":80})");
+      Check(fp_blk.find("result") && fp_blk.find("result")->find("isError")->as_bool(false),
+            "samurai_target_fingerprint blocks public IP fail-closed");
+
+      // 11. samurai_scenario_validate_save (save + diff)
+      const std::string scn_out = "/tmp/samurai_mcp_test_scn.json";
+      const std::string scn_a =
+          R"({"schema_version":1,"protocol":"http1","personas":{"web_user":{"device_profile":"web","weight":1.0}},"flows":{"health":{"persona":"web_user","steps":[{"type":"request","method":"GET","path":"/healthz"},{"type":"end_session"}]}},"load_model":{"backend":"http1","concurrent_vus":4,"duration_s":5}})";
+      const std::string scn_b =
+          R"({"schema_version":1,"protocol":"http2","personas":{"web_user":{"device_profile":"web","weight":1.0}},"flows":{"health":{"persona":"web_user","steps":[{"type":"request","method":"GET","path":"/healthz"},{"type":"request","method":"GET","path":"/items"},{"type":"end_session"}]},"browse":{"persona":"web_user","steps":[{"type":"request","method":"GET","path":"/catalog"}]}},"load_model":{"backend":"http2","concurrent_vus":8,"duration_s":10}})";
+      auto sv_r = call_tool(937, "samurai_scenario_validate_save",
+                            std::string(R"({"action":"save","scenario":)") + scn_a +
+                                R"(,"output_path":")" + scn_out + R"("})");
+      Check(sv_r.find("result") && !sv_r.find("result")->find("isError")->as_bool(true),
+            "samurai_scenario_validate_save saves valid scenario");
+      auto df_r = call_tool(938, "samurai_scenario_validate_save",
+                            std::string(R"({"action":"diff","scenario_a":)") + scn_a +
+                                R"(,"scenario_b":)" + scn_b + "}");
+      Check(df_r.find("result") && !df_r.find("result")->find("isError")->as_bool(true),
+            "samurai_scenario_validate_save diffs two scenarios");
+      std::remove(scn_out.c_str());
+
+      // 12. samurai_telemetry_metrics (ipfix_listen loopback self_test + textfile)
+      auto tm_ipfix = call_tool(939, "samurai_telemetry_metrics",
+                                R"({"source":"ipfix_listen","port":0,"self_test":true,"timeout_ms":1000})");
+      const auto tip = Parse(tm_ipfix.find("result")->find("content")->elements()[0].find("text")->as_string());
+      Check(tip.value.find("packet_received") && tip.value.find("packet_received")->as_bool(false) &&
+                tip.value.find("header_version")->as_int(0) == 10,
+            "samurai_telemetry_metrics ipfix_listen receives and decodes IPFIX v10 packet");
+
+      // 13. samurai_report_generate (list_artifacts + markdown)
+      auto rep_list = call_tool(940, "samurai_report_generate", R"({"action":"list_artifacts"})");
+      Check(rep_list.find("result") && !rep_list.find("result")->find("isError")->as_bool(true),
+            "samurai_report_generate list_artifacts succeeds");
+      auto rep_md = call_tool(941, "samurai_report_generate",
+                              R"({"format":"markdown","baseline":{"actual_rps":1000,"errors":0},"candidate":{"actual_rps":1500,"errors":0,"latency_p99_ms":4.5}})");
+      const auto rmp = Parse(rep_md.find("result")->find("content")->elements()[0].find("text")->as_string());
+      Check(rmp.value.find("content")->as_string().find("1500.00") != std::string::npos,
+            "samurai_report_generate renders markdown executive report");
     }
   }
 

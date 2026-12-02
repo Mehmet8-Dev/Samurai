@@ -4,7 +4,7 @@ A **100% native C++17, zero-Python, modular Model Context Protocol (MCP) server*
 
 Links directly against `samurai_core` (native JSON + `ValidateTargetSafety`), `samurai_control` (`ClosedLoopController`, **Mahoraga `RlPolicy`** SRLP MLP & RL² GRU, `LeverShield`, `RlExploreConfig`, `SplitJobToShards`, `SplitTelcoSubscribers`, `AutoscaleController`), and `samurai_scenario` (`parse_spec`, `build_worker_session_plans_native`, `evaluate_sla_native`).
 
-Exposes **41 native tools**, **10 MCP Skill Resources (`samurai://skills/...`)**, and **10 MCP Workflow Prompts** over stdio JSON-RPC 2.0 — enabling Claude Code, Cursor, Codex, Antigravity, and autonomous RL agents to execute live tests against authorized target servers across all 10 workers (L4, L7/TLS/H2/QUIC, GPU BAR1 P2P, 4G/5G Telco CUPS, IPFIX), discover/provision/scale cluster nodes, dispatch distributed multi-worker jobs, run Scenario Engine journeys, discover Docker/OpenAPI services, manage async soak jobs, and drive Closed-Loop Autopilot runs.
+Exposes **57 native tools** (with MCP `annotations`: `readOnlyHint`/`destructiveHint`/`idempotentHint`/`openWorldHint`), **16 MCP Skill Resources (`samurai://skills/...`)**, **4 Dynamic Resource Templates (`resources/templates/list`)**, and **16 MCP Workflow Prompts** over stdio JSON-RPC 2.0 — enabling Claude Code, Cursor, Codex, Antigravity, and autonomous RL agents to execute live tests against authorized target servers across all 10 workers (L4, L7/TLS/H2/QUIC, GPU BAR1 P2P, 4G/5G Telco CUPS, IPFIX), discover/provision/scale cluster nodes, dispatch distributed multi-worker jobs, run Scenario Engine journeys, fingerprint HTTP/TLS/WAF targets, inspect hardware/XDP/`samurai.conf`, manage Mahoraga RL policies & continual memory, audit JWT/CURVE/HA control-plane security, and generate Markdown/HTML/JSON executive reports.
 
 ---
 
@@ -12,13 +12,16 @@ Exposes **41 native tools**, **10 MCP Skill Resources (`samurai://skills/...`)**
 
 | Module | Responsibility |
 | :--- | :--- |
-| [`samurai/mcp/protocol.hpp`](../samurai/mcp/protocol.hpp) / `.cpp` | MCP `2024-11-05` JSON-RPC 2.0 engine (`tools/*`, `resources/*`, `prompts/*`, `initialize`, `ping`) |
+| [`samurai/mcp/protocol.hpp`](../samurai/mcp/protocol.hpp) / `.cpp` | MCP `2024-11-05` JSON-RPC 2.0 engine (`tools/*` with annotations, `resources/*` + `resources/templates/list`, `prompts/*`, `initialize`, `ping`) |
 | [`samurai/mcp/safety.hpp`](../samurai/mcp/safety.hpp) / `.cpp` | Fail-closed target safety gate wrapping `samurai::core::ValidateTargetSafety` (`allow_public=false`) |
 | [`samurai/mcp/runtime_tools.hpp`](../samurai/mcp/runtime_tools.hpp) / `.cpp` | Shell-free POSIX `fork/execv/poll` runner, binary auto-discovery, benchmark & RFC compliance tools |
 | [`samurai/mcp/cluster_tools.hpp`](../samurai/mcp/cluster_tools.hpp) / `.cpp` | Distributed cluster discovery, SSH node provisioning, live shard reconfiguration, abort, in-process sharding/autoscale planning, and loopback local multi-worker mesh manager |
-| [`samurai/mcp/autopilot_tools.hpp`](../samurai/mcp/autopilot_tools.hpp) / `.cpp` | Closed-Loop Autopilot & Mahoraga RL session manager (`AIMD` / `BinSearch` / `kRl` + `RlPolicy` + `LeverShield` + `RlExploreConfig`) |
-| [`samurai/mcp/scenario_tools.hpp`](../samurai/mcp/scenario_tools.hpp) / `.cpp` | Scenario Engine in-process compiler, weighted worker scheduler, SLA evaluator, and fail-closed live runner |
-| [`samurai/mcp/tool_registry.hpp`](../samurai/mcp/tool_registry.hpp) / `.cpp` | Registration of all 25 tools, 5 skill resources, and 5 workflow prompts |
+| [`samurai/mcp/autopilot_tools.hpp`](../samurai/mcp/autopilot_tools.hpp) / `.cpp` | Closed-Loop Autopilot & Mahoraga RL session manager (`AIMD` / `BinSearch` / `kRl` + `RlPolicy` + `LeverShield` + `OnlineAdapter` + `NoveltyDetector` + `VariantMemory`/`BanMemory`) |
+| [`samurai/mcp/rl_tools.hpp`](../samurai/mcp/rl_tools.hpp) / `.cpp` | Mahoraga `.srlp` policy catalog, RL² GRU dry-run evaluator, and persistent RL memory store manager |
+| [`samurai/mcp/config_tools.hpp`](../samurai/mcp/config_tools.hpp) / `.cpp` | `samurai.conf` + `SAMURAI_*` env precedence inspector and workload-tuned INI generator |
+| [`samurai/mcp/security_tools.hpp`](../samurai/mcp/security_tools.hpp) / `.cpp` | HS256 RBAC JWT encoder/verifier, ZMQ CURVE Z85 keygen, `RbacAuditLog` query, and HA leader status |
+| [`samurai/mcp/scenario_tools.hpp`](../samurai/mcp/scenario_tools.hpp) / `.cpp` | Scenario Engine in-process compiler, weighted worker scheduler, SLA evaluator, spec save/diff, and fail-closed live runner |
+| [`samurai/mcp/tool_registry.hpp`](../samurai/mcp/tool_registry.hpp) / `.cpp` | Registration of all 57 tools (with MCP annotations), 16 skill resources, 4 resource templates, and 16 workflow prompts |
 | [`samurai/mcp/setup_tools.hpp`](../samurai/mcp/setup_tools.hpp) / `.cpp` | Automated MCP client diagnostics (`doctor`) & registration (`setup`) across 10+ AI clients |
 | [`samurai/mcp/test_samurai_mcp.cpp`](../samurai/mcp/test_samurai_mcp.cpp) | Native C++17 verification suite (`test_samurai_mcp`) |
 
@@ -83,7 +86,7 @@ claude mcp add samurai -- docker run -i --rm --network host samurai:local samura
 
 ---
 
-## All 41 Native MCP Tools
+## All 57 Native MCP Tools
 
 ### Dataplane, Live Target Testing, Benchmarks & RFC Compliance (6 Tools)
 | Tool | Purpose |
@@ -150,11 +153,54 @@ claude mcp add samurai -- docker run -i --rm --network host samurai:local samura
 | `samurai_autopilot_explain` | Explains `ClosedLoopController` decisions, `LeverShield` interventions, and `ban_pressure` |
 | `samurai_scenario_templates` | Generates ready-to-run Scenario JSON templates verified by `samurai_scenario_native` |
 
+### Mahoraga RL Policies, Continual Memory & Novelty (4 Tools)
+| Tool | Purpose |
+| :--- | :--- |
+| `samurai_rl_list_policies` | Lists `.srlp` models in `artifacts/rl/` and `$SAMURAI_RL_POLICY_DIR` with `MLP`/`RL^2 GRU` dimensions |
+| `samurai_rl_memory_inspect` | Inspects or prunes `VariantMemory`, `BanMemory`, `NoveltyMemory`, and `AdapterMemory` JSON stores |
+| `samurai_rl_policy_eval` | Runs sequential dry-run inference on an `.srlp` policy via `RlPolicy::ProposeFor()` |
+| `samurai_autopilot_novelty_probe` | Inspects or probes an active session's `NoveltyDetector` (unexplained loss) and `OnlineAdapter` state |
+
+### GPU/XDP Hardware Inspection & `samurai.conf` Tuning (4 Tools)
+| Tool | Purpose |
+| :--- | :--- |
+| `samurai_gpu_inspect` | Inspects NVIDIA GPUs, PCIe BDFs/BAR1 sizes, `nvidia_peermem`/`vfio_pci`, and GPU/DOCA/DPDK readiness |
+| `samurai_xdp_inspect` | Inspects AF_XDP/BPF, `xdp_prog.o`, NIC queues, capabilities, `GetLocalIp()`, and `GetGatewayMac()` |
+| `samurai_config_inspect` | Inspects effective `samurai.conf` + `SAMURAI_*` env overrides with sensitive secrets masked |
+| `samurai_config_generate` | Generates (and optionally saves) workload-tuned `samurai.conf` INI configs |
+
+### Control-Plane Security, Auth, CURVE & HA (4 Tools)
+| Tool | Purpose |
+| :--- | :--- |
+| `samurai_auth_jwt` | Mints or verifies scoped HS256 RBAC JWTs (`admin`/`operator`/`viewer`, `tenant_namespace`) |
+| `samurai_curve_keygen` | Generates ZMQ CURVE Z85 keypairs or derives public keys from secret keys |
+| `samurai_audit_query` | Verifies SHA-256 chain integrity and filters `RbacAuditLog` entries by role/action/tenant/verdict |
+| `samurai_cluster_ha_status` | Inspects `static`, `file`-lease, or fail-closed `redis` HA leader election state |
+
+### Target Fingerprinting, Scenario Diff/Save, Telemetry & Reporting (4 Tools)
+| Tool | Purpose |
+| :--- | :--- |
+| `samurai_target_fingerprint` | Lightweight fail-closed HTTP/HTTPS & TLS/ALPN fingerprinting (WAF, rate-limit headers, recommendations) |
+| `samurai_scenario_validate_save` | Validates and atomically saves Scenario JSON specs or diffs two scenarios (`flows`, `steps`, `load_model`) |
+| `samurai_telemetry_metrics` | Parses Prometheus `/metrics` or `monitoring/textfile/*.prom` to JSON, or checks loopback UDP IPFIX/NetFlow |
+| `samurai_report_generate` | Lists saved artifacts or renders Markdown/HTML/JSON executive reports from run comparisons |
+
+---
+
+## Dynamic Resource Templates (`resources/templates/list`)
+
+| URI Template | Purpose |
+| :--- | :--- |
+| `samurai://skills/{slug}` | Load any portable skill playbook markdown by slug |
+| `samurai://jobs/{job_id}` | Inspect live status and final telemetry of an async soak job |
+| `samurai://autopilot/{session_id}` | Inspect live Autopilot / Mahoraga RL session state |
+| `samurai://rl-policies/{name}` | Inspect `.srlp` policy architecture and dimensions |
+
 ---
 
 ## Portable Agent Skills (Exposed via MCP `resources/*` & `prompts/*`)
 
-All 10 skills are served automatically over MCP (`samurai://skills/<name>`) and stored under `skills/`:
+All 16 skills are served automatically over MCP (`samurai://skills/<name>`) and stored under `skills/`:
 
 | Skill URI | File | Scope |
 | :--- | :--- | :--- |
@@ -168,3 +214,9 @@ All 10 skills are served automatically over MCP (`samurai://skills/<name>`) and 
 | `samurai://skills/samurai-k8s-cloud-scale` | [`skills/samurai-k8s-cloud-scale/SKILL.md`](../skills/samurai-k8s-cloud-scale/SKILL.md) | Kubernetes Deployment/StatefulSet scaling & cluster events |
 | `samurai://skills/samurai-preflight-diagnostics` | [`skills/samurai-preflight-diagnostics/SKILL.md`](../skills/samurai-preflight-diagnostics/SKILL.md) | Host NIC/HugePage/capability inspection, `doctor` & network preflight |
 | `samurai://skills/samurai-telemetry-audit` | [`skills/samurai-telemetry-audit/SKILL.md`](../skills/samurai-telemetry-audit/SKILL.md) | IPFIX/NetFlow v9 probe, RBAC SHA-256 audit verification & safety policy |
+| `samurai://skills/samurai-rl-continual-memory` | [`skills/samurai-rl-continual-memory/SKILL.md`](../skills/samurai-rl-continual-memory/SKILL.md) | Mahoraga `.srlp` policy catalog, RL² GRU dry-run, `OnlineAdapter` & `NoveltyDetector` memory |
+| `samurai://skills/samurai-gpu-kernel-bypass` | [`skills/samurai-gpu-kernel-bypass/SKILL.md`](../skills/samurai-gpu-kernel-bypass/SKILL.md) | NVIDIA BAR1 P2P, AF_XDP/BPF, DPDK HugePages & BlueField DOCA preflight |
+| `samurai://skills/samurai-waf-evasion-lab` | [`skills/samurai-waf-evasion-lab/SKILL.md`](../skills/samurai-waf-evasion-lab/SKILL.md) | Lightweight HTTP/TLS/ALPN/WAF fingerprinting paired with `LeverShield` & `NoveltyDetector` |
+| `samurai://skills/samurai-config-tuning` | [`skills/samurai-config-tuning/SKILL.md`](../skills/samurai-config-tuning/SKILL.md) | `samurai.conf` + `SAMURAI_*` precedence audit & workload-tuned INI generation |
+| `samurai://skills/samurai-cluster-security-ha` | [`skills/samurai-cluster-security-ha/SKILL.md`](../skills/samurai-cluster-security-ha/SKILL.md) | ZMQ CURVE keypairs, HS256 RBAC JWTs, `RbacAuditLog` queries & HA leadership |
+| `samurai://skills/samurai-regression-reporting` | [`skills/samurai-regression-reporting/SKILL.md`](../skills/samurai-regression-reporting/SKILL.md) | Scenario diffing, Prometheus/textfile/IPFIX parsing, KPI gates & Markdown/HTML reports |

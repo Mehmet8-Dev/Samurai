@@ -27,11 +27,20 @@ struct ToolResult {
 
 using ToolHandler = std::function<ToolResult(const samurai::core::json::Value& args)>;
 
+struct ToolAnnotations {
+  bool has_annotations = false;
+  bool read_only_hint = false;
+  bool destructive_hint = false;
+  bool idempotent_hint = false;
+  bool open_world_hint = false;
+};
+
 struct ToolSpec {
   std::string name;
   std::string description;
   samurai::core::json::Value input_schema;
   ToolHandler handler;
+  ToolAnnotations annotations{};
 };
 
 struct ResourceSpec {
@@ -40,6 +49,14 @@ struct ResourceSpec {
   std::string description;
   std::string mime_type = "text/markdown";
   std::function<std::string()> reader;
+};
+
+struct ResourceTemplateSpec {
+  std::string uri_template;
+  std::string name;
+  std::string description;
+  std::string mime_type = "application/json";
+  std::function<std::optional<std::string>(const std::string& uri)> matcher_reader;
 };
 
 struct PromptArgument {
@@ -65,7 +82,9 @@ class McpServer {
 
   void RegisterTool(ToolSpec spec);
   void RegisterResource(ResourceSpec spec);
+  void RegisterResourceTemplate(ResourceTemplateSpec spec);
   void RegisterPrompt(PromptSpec spec);
+  void SetToolAnnotations(const std::string& tool_name, const ToolAnnotations& annotations);
 
   // Dispatches a single JSON-RPC 2.0 request object. Returns std::nullopt for
   // notifications that require no response.
@@ -79,6 +98,7 @@ class McpServer {
 
   std::size_t ToolCount() const { return tools_.size(); }
   std::size_t ResourceCount() const { return resources_.size(); }
+  std::size_t ResourceTemplateCount() const { return resource_templates_.size(); }
   std::size_t PromptCount() const { return prompts_.size(); }
 
  private:
@@ -86,6 +106,7 @@ class McpServer {
   std::string version_;
   std::vector<ToolSpec> tools_;
   std::vector<ResourceSpec> resources_;
+  std::vector<ResourceTemplateSpec> resource_templates_;
   std::vector<PromptSpec> prompts_;
 };
 

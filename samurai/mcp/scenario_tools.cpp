@@ -3,11 +3,14 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <cctype>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <exception>
+#include <filesystem>
 #include <fstream>
+#include <map>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -480,6 +483,135 @@ ToolResult HandleScenarioEvaluateSla(const Value& args) {
       tcp_timeout_close_count);
 
   return MakeToolSuccess(eval);
+}
+
+ToolResult HandleScenarioValidateSave(const Value& args) {
+  namespace fs = std::filesystem;
+  std::string action = "save";
+  if (const Value* v = args.find("action"); v && v->is_string() && !v->as_string().empty()) {
+    action = v->as_string();
+    for (char& c : action) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+  }
+
+  if (action == "diff") {
+    Value doc_a, doc_b;
+    auto load_side = [](const Value& parent, const char* obj_key, const char* file_key, Value& out_doc) -> std::string {
+      Value tmp = Value::Object();
+      if (const Value* o = parent.find(obj_key); o && o->is_object()) {
+        tmp.set("scenario", *o);
+      } else if (const Value* f = parent.find(file_key); f && f->is_string() && !f->as_string().empty()) {
+        tmp.set("scenario_file", *f);
+      } else {
+        return std::string("Missing ") + obj_key + " or " + file_key;
+      }
+      std::string raw, src;
+      Value summary;
+      const std::string err = LoadAndValidateScenarioJson(tmp, raw, src, &summary);
+      if (!err.empty()) return err;
+      out_doc = Parse(raw).value;
+      return "";
+    };
+
+    const std::string err_a = load_side(args, "scenario_a", "scenario_a_file", doc_a);
+    if (!err_a.empty()) return MakeToolError("scenario_a invalid: " + err_a);
+    const std::string err_b = load_side(args, "scenario_b", "scenario_b_file", doc_b);
+    if (!err_b.empty()) return MakeToolError("scenario_b invalid: " + err_b);
+
+    const auto spec_a = samurai::scenario_native::parse_spec(doc_a);
+    const auto spec_b = samurai::scenario_native::parse_spec(doc_b);
+
+    std::map<std::string, std::size_t> flows_a, flows_b;
+    for (const auto& f : spec_a.flows) flows_a[f.name] = f.steps.size();
+    for (const auto& f : spec_b.flows) flows_b[f.name] = f.steps.size();
+
+    Value added = Value::Array();
+    Value removed = Value::Array();
+    Value changed = Value::Array();
+    for (const auto& [name, cnt] : flows_b) {
+      auto it = flows_a.find(name);
+      if (it == flows_a.end()) {
+        added.push_back(Value::Str(name));
+      } else if (it->second != cnt) {
+        Value ch = Value::Object();
+        ch.set("flow", Value::Str(name));
+        ch.set("steps_a", Value::Int(static_cast<std::int64_t>(it->second)));
+        ch.set("steps_b", Value::Int(static_cast<std::int64_t>(cnt)));
+        changed.push_back(std::move(ch));
+      }
+    }
+    for (const auto& [name, _] : flows_a) {
+      if (flows_b.find(name) == flows_b.end()) removed.push_back(Value::Str(name));
+    }
+
+    Value lm_diff = Value::Object();
+    lm_diff.set("backend_changed", Value::Bool(spec_a.load_model.backend != spec_b.load_model.backend));
+    lm_diff.set("backend_a", Value::Str(spec_a.load_model.backend));
+    lm_diff.set("backend_b", Value::Str(spec_b.load_model.backend));
+    lm_diff.set("vus_a", Value::Int(spec_a.load_model.concurrent_vus));
+    lm_diff.set("vus_b", Value::Int(spec_b.load_model.concurrent_vus));
+    lm_diff.set("duration_s_a", Value::Double(spec_a.load_model.duration_s));
+    lm_diff.set("duration_s_b", Value::Double(spec_b.load_model.duration_s));
+
+    Value out = Value::Object();
+    out.set("action", Value::Str("diff"));
+    out.set("flows_added", std::move(added));
+    out.set("flows_removed", std::move(removed));
+    out.set("flows_changed", std::move(changed));
+    out.set("load_model", std::move(lm_diff));
+    out.set("summary_a", SummarizeSpec(spec_a));
+    out.set("summary_b", SummarizeSpec(spec_b));
+    return MakeToolSuccess(std::move(out));
+  }
+
+  if (action != "save" && action != "validate") {
+    return MakeToolError("action must be 'save', 'validate', or 'diff'");
+  }
+
+  std::string raw_json, src_path;
+  Value summary;
+  const std::string err = LoadAndValidateScenarioJson(args, raw_json, src_path, &summary);
+  if (!err.empty()) return MakeToolError(err);
+
+  Value out = Value::Object();
+  out.set("action", Value::Str(action));
+  out.set("valid", Value::Bool(true));
+  out.set("summary", std::move(summary));
+  out.set("saved", Value::Bool(false));
+
+  if (action == "save") {
+    std::string output_path;
+    if (const Value* v = args.find("output_path"); v && v->is_string()) {
+      output_path = v->as_string();
+    }
+    if (output_path.empty()) {
+      return MakeToolError("output_path is required when action='save'");
+    }
+    if (output_path.find("..") != std::string::npos ||
+        (output_path.front() == '/' && output_path.rfind("/tmp/", 0) != 0)) {
+      return MakeToolError("output_path must be a relative workspace path or /tmp/... without '..'");
+    }
+    if (output_path.size() < 5 || output_path.substr(output_path.size() - 5) != ".json") {
+      return MakeToolError("output_path must end with .json");
+    }
+    std::error_code ec;
+    const fs::path p(output_path);
+    if (p.has_parent_path()) fs::create_directories(p.parent_path(), ec);
+    const std::string tmp = output_path + ".tmp";
+    {
+      std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
+      if (!f.is_open()) return MakeToolError("Failed to write temp scenario file: " + tmp);
+      f << raw_json << "\n";
+      if (!f.good()) return MakeToolError("I/O error writing scenario file: " + tmp);
+    }
+    if (std::rename(tmp.c_str(), output_path.c_str()) != 0) {
+      return MakeToolError("Failed atomic rename for scenario file: " + output_path);
+    }
+    out.set("saved", Value::Bool(true));
+    out.set("output_path", Value::Str(output_path));
+    out.set("bytes_written", Value::Int(static_cast<std::int64_t>(raw_json.size() + 1)));
+  }
+
+  return MakeToolSuccess(std::move(out));
 }
 
 }  // namespace samurai::mcp

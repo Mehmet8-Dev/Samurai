@@ -22,6 +22,9 @@
 #include <utility>
 #include <vector>
 
+#include <openssl/ssl.h>
+#include <openssl/err.h>
+
 #include "runtime_tools.hpp"
 
 namespace samurai::mcp {
@@ -995,6 +998,280 @@ ToolResult HandleDiscoverApis(const Value& args, const SafetyConfig& safety) {
   out.set("tcp_open_count", Value::Int(open_count));
   out.set("http_services_count", Value::Int(http_service_count));
   out.set("services", std::move(results));
+  return MakeToolSuccess(std::move(out));
+}
+
+namespace {
+
+HttpProbeOutcome HttpsProbeTcp(const std::string& ip,
+                               int port,
+                               const std::string& path,
+                               const std::string& host_header,
+                               const std::string& sni_host,
+                               const std::string& bearer_token,
+                               int connect_timeout_ms,
+                               int request_timeout_ms,
+                               std::string& tls_version_out,
+                               std::string& alpn_out) {
+  HttpProbeOutcome out;
+  const int fd = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+  if (fd < 0) {
+    out.error = std::string("socket() failed: ") + std::strerror(errno);
+    return out;
+  }
+
+  sockaddr_in addr{};
+  addr.sin_family = AF_INET;
+  addr.sin_port = htons(static_cast<std::uint16_t>(port));
+  if (::inet_pton(AF_INET, ip.c_str(), &addr.sin_addr) != 1) {
+    ::close(fd);
+    out.error = "Invalid IPv4 address: " + ip;
+    return out;
+  }
+
+  std::string conn_err;
+  if (ConnectWithTimeout(fd, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr),
+                         connect_timeout_ms, conn_err) != 0) {
+    ::close(fd);
+    out.error = "connect failed: " + conn_err;
+    return out;
+  }
+
+  SSL_CTX* ctx = SSL_CTX_new(TLS_client_method());
+  if (!ctx) {
+    ::close(fd);
+    out.error = "SSL_CTX_new failed";
+    return out;
+  }
+  // Advertise h2 + http/1.1 ALPN so we can detect HTTP/2 readiness safely.
+  static const unsigned char kAlpn[] = {2, 'h', '2', 8, 'h', 't', 't', 'p', '/', '1', '.', '1'};
+  SSL_CTX_set_alpn_protos(ctx, kAlpn, sizeof(kAlpn));
+  SSL_CTX_set_verify(ctx, SSL_VERIFY_NONE, nullptr);
+
+  timeval tv{};
+  tv.tv_sec = std::max(1, request_timeout_ms / 1000);
+  tv.tv_usec = (request_timeout_ms % 1000) * 1000;
+  ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+  ::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+
+  SSL* ssl = SSL_new(ctx);
+  if (!ssl) {
+    SSL_CTX_free(ctx);
+    ::close(fd);
+    out.error = "SSL_new failed";
+    return out;
+  }
+  const std::string sni = !sni_host.empty() ? sni_host : host_header;
+  if (!sni.empty()) SSL_set_tlsext_host_name(ssl, sni.c_str());
+  SSL_set_fd(ssl, fd);
+
+  const auto t0 = std::chrono::steady_clock::now();
+  if (SSL_connect(ssl) != 1) {
+    SSL_free(ssl);
+    SSL_CTX_free(ctx);
+    ::close(fd);
+    out.error = "TLS handshake failed";
+    return out;
+  }
+
+  if (const char* ver = SSL_get_version(ssl)) tls_version_out = ver;
+  const unsigned char* alpn_ptr = nullptr;
+  unsigned int alpn_len = 0;
+  SSL_get0_alpn_selected(ssl, &alpn_ptr, &alpn_len);
+  if (alpn_ptr && alpn_len > 0) {
+    alpn_out.assign(reinterpret_cast<const char*>(alpn_ptr), alpn_len);
+  }
+
+  const std::string norm_path = (!path.empty() && path[0] == '/') ? path : ("/" + path);
+  const std::string host_val = !host_header.empty() ? host_header : (ip + ":" + std::to_string(port));
+  std::ostringstream req;
+  req << "GET " << norm_path << " HTTP/1.1\r\n"
+      << "Host: " << host_val << "\r\n"
+      << "User-Agent: SamuraiFingerprint/3.5\r\n"
+      << "Accept: application/json, text/plain, */*\r\n"
+      << "Connection: close\r\n";
+  if (!bearer_token.empty()) req << "Authorization: Bearer " << bearer_token << "\r\n";
+  req << "\r\n";
+  const std::string wire = req.str();
+  SSL_write(ssl, wire.data(), static_cast<int>(wire.size()));
+
+  std::string raw;
+  char buf[4096];
+  while (raw.size() < kMaxHttpReadBytes) {
+    const int n = SSL_read(ssl, buf, sizeof(buf));
+    if (n <= 0) break;
+    raw.append(buf, static_cast<std::size_t>(n));
+  }
+  const auto t1 = std::chrono::steady_clock::now();
+  out.latency_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+
+  SSL_shutdown(ssl);
+  SSL_free(ssl);
+  SSL_CTX_free(ctx);
+  ::close(fd);
+
+  const std::size_t sep = raw.find("\r\n\r\n");
+  if (sep == std::string::npos) {
+    out.error = raw.empty() ? "Empty HTTPS response" : "Malformed HTTPS response";
+    return out;
+  }
+  const std::string header_block = raw.substr(0, sep);
+  std::string body_raw = raw.substr(sep + 4);
+  std::istringstream hss(header_block);
+  std::string status_line;
+  std::getline(hss, status_line);
+  if (!status_line.empty() && status_line.back() == '\r') status_line.pop_back();
+  const std::size_t sp1 = status_line.find(' ');
+  if (sp1 == std::string::npos || status_line.rfind("HTTP/", 0) != 0) {
+    out.error = "Non-HTTP response over TLS";
+    return out;
+  }
+  out.http_status = std::atoi(status_line.c_str() + sp1 + 1);
+  std::string hline;
+  while (std::getline(hss, hline)) {
+    if (!hline.empty() && hline.back() == '\r') hline.pop_back();
+    const std::size_t colon = hline.find(':');
+    if (colon == std::string::npos) continue;
+    out.headers[LowerCopy(TrimCopy(hline.substr(0, colon)))] = TrimCopy(hline.substr(colon + 1));
+  }
+  const auto te_it = out.headers.find("transfer-encoding");
+  out.body = (te_it != out.headers.end() && ContainsInsensitive(te_it->second, "chunked"))
+                 ? DecodeChunkedBody(body_raw)
+                 : std::move(body_raw);
+  out.ok = out.http_status > 0;
+  return out;
+}
+
+}  // namespace
+
+ToolResult HandleTargetFingerprint(const Value& args, const SafetyConfig& safety) {
+  std::string safety_err;
+  const SafetyConfig eff = EffectiveSafetyConfig(args, safety, &safety_err);
+  if (!safety_err.empty()) {
+    return MakeToolError("Invalid target authorization parameter: " + safety_err);
+  }
+
+  const std::string raw_target = OptStr(args, "target", "");
+  if (raw_target.empty()) return MakeToolError("target is required");
+
+  std::string resolved_ip;
+  const auto chk = ResolveMcpTarget(raw_target, eff, resolved_ip);
+  if (!chk.ok) {
+    return MakeToolError("Target blocked by fail-closed MCP safety gate: " + chk.reason);
+  }
+
+  std::string scheme = LowerCopy(OptStr(args, "scheme", "http"));
+  if (scheme != "http" && scheme != "https") {
+    return MakeToolError("scheme must be 'http' or 'https'");
+  }
+  const int port = static_cast<int>(OptInt(args, "port", scheme == "https" ? 443 : 80));
+  if (port < 1 || port > 65535) return MakeToolError("port must be 1..65535");
+
+  const std::string host_header = OptStr(args, "host_header", raw_target != resolved_ip ? raw_target : "");
+  const std::string bearer = OptStr(args, "auth_token", "");
+  const int connect_ms = static_cast<int>(std::clamp<std::int64_t>(OptInt(args, "connect_timeout_ms", 500), 50, 5000));
+  const int req_ms = static_cast<int>(std::clamp<std::int64_t>(OptInt(args, "request_timeout_ms", 1500), 100, 10000));
+
+  std::vector<std::string> paths;
+  if (const Value* pa = args.find("probe_paths"); pa && pa->is_array() && !pa->elements().empty()) {
+    for (const auto& el : pa->elements()) {
+      if (el.is_string() && !el.as_string().empty() && paths.size() < 8) {
+        paths.push_back(el.as_string());
+      }
+    }
+  }
+  if (paths.empty()) paths = {"/", "/healthz", "/api/health"};
+
+  std::set<std::string> waf_signals;
+  std::set<std::string> rate_limit_headers;
+  std::string detected_server;
+  std::string tls_version;
+  std::string alpn_proto;
+  bool any_ok = false;
+  bool saw_429_or_503 = false;
+  bool saw_403_waf = false;
+  double sum_latency_ms = 0.0;
+  int ok_count = 0;
+
+  Value probes_arr = Value::Array();
+  for (const auto& p : paths) {
+    HttpProbeOutcome res;
+    if (scheme == "https") {
+      res = HttpsProbeTcp(resolved_ip, port, p, host_header, host_header, bearer,
+                          connect_ms, req_ms, tls_version, alpn_proto);
+    } else {
+      res = HttpProbeTcp(resolved_ip, port, p, host_header, bearer, connect_ms, req_ms);
+    }
+
+    Value item = Value::Object();
+    item.set("path", Value::Str(p));
+    item.set("ok", Value::Bool(res.ok));
+    item.set("http_status", Value::Int(res.http_status));
+    item.set("latency_ms", Value::Double(res.latency_ms));
+    if (!res.error.empty()) item.set("error", Value::Str(res.error));
+
+    if (res.ok) {
+      any_ok = true;
+      ++ok_count;
+      sum_latency_ms += res.latency_ms;
+      if (res.http_status == 429 || res.http_status == 503) saw_429_or_503 = true;
+      if (res.http_status == 403) saw_403_waf = true;
+
+      Value hdrs = Value::Object();
+      for (const auto& [k, v] : res.headers) {
+        if (k == "server" && detected_server.empty()) detected_server = v;
+        if (k == "server" || k == "via" || k == "x-powered-by" || k == "cf-ray" ||
+            k == "x-cache" || k == "retry-after" || k == "www-authenticate" ||
+            k.rfind("x-ratelimit", 0) == 0 || k.rfind("ratelimit", 0) == 0 ||
+            k.rfind("x-waf", 0) == 0 || k.rfind("x-sucuri", 0) == 0) {
+          hdrs.set(k, Value::Str(v));
+        }
+        if (k == "retry-after" || k.rfind("x-ratelimit", 0) == 0 || k.rfind("ratelimit", 0) == 0) {
+          rate_limit_headers.insert(k + ": " + v);
+        }
+        if (k == "cf-ray" || ContainsInsensitive(v, "cloudflare")) waf_signals.insert("cloudflare");
+        if (ContainsInsensitive(v, "mod_security") || ContainsInsensitive(v, "modsecurity")) waf_signals.insert("modsecurity");
+        if (ContainsInsensitive(v, "envoy")) waf_signals.insert("envoy");
+        if (ContainsInsensitive(v, "akamai")) waf_signals.insert("akamai");
+        if (ContainsInsensitive(v, "awselb") || k == "x-amzn-requestid") waf_signals.insert("aws_alb_waf");
+        if (k.rfind("x-waf", 0) == 0) waf_signals.insert("generic_waf_header");
+      }
+      if (ContainsInsensitive(res.body, "captcha") || ContainsInsensitive(res.body, "attention required")) {
+        waf_signals.insert("challenge_page_detected");
+      }
+      item.set("notable_headers", std::move(hdrs));
+      item.set("body_preview", Value::Str(SanitizePreview(res.body, 256)));
+    }
+    probes_arr.push_back(std::move(item));
+  }
+
+  Value waf_arr = Value::Array();
+  for (const auto& w : waf_signals) waf_arr.push_back(Value::Str(w));
+  Value rl_arr = Value::Array();
+  for (const auto& r : rate_limit_headers) rl_arr.push_back(Value::Str(r));
+
+  Value rec = Value::Object();
+  rec.set("recommended_worker", Value::Str("l7"));
+  rec.set("recommended_protocol", Value::Str(alpn_proto == "h2" ? "http2" : "http1"));
+  rec.set("recommended_scheme", Value::Str(scheme));
+  rec.set("recommended_autopilot_strategy", Value::Str((saw_429_or_503 || saw_403_waf || !waf_signals.empty()) ? "rl" : "aimd"));
+  rec.set("enable_lever_shield", Value::Bool(saw_403_waf || !waf_signals.empty()));
+  rec.set("enable_novelty_detector", Value::Bool(!waf_signals.empty()));
+
+  Value out = Value::Object();
+  out.set("target", Value::Str(raw_target));
+  out.set("resolved_ip", Value::Str(resolved_ip));
+  out.set("port", Value::Int(port));
+  out.set("scheme", Value::Str(scheme));
+  out.set("reachable", Value::Bool(any_ok));
+  if (!detected_server.empty()) out.set("server", Value::Str(detected_server));
+  if (!tls_version.empty()) out.set("tls_version", Value::Str(tls_version));
+  if (!alpn_proto.empty()) out.set("alpn", Value::Str(alpn_proto));
+  if (ok_count > 0) out.set("avg_latency_ms", Value::Double(sum_latency_ms / ok_count));
+  out.set("waf_signals", std::move(waf_arr));
+  out.set("rate_limit_headers", std::move(rl_arr));
+  out.set("recommendations", std::move(rec));
+  out.set("probes", std::move(probes_arr));
   return MakeToolSuccess(std::move(out));
 }
 

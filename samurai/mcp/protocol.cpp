@@ -60,8 +60,21 @@ void McpServer::RegisterResource(ResourceSpec spec) {
   resources_.push_back(std::move(spec));
 }
 
+void McpServer::RegisterResourceTemplate(ResourceTemplateSpec spec) {
+  resource_templates_.push_back(std::move(spec));
+}
+
 void McpServer::RegisterPrompt(PromptSpec spec) {
   prompts_.push_back(std::move(spec));
+}
+
+void McpServer::SetToolAnnotations(const std::string& tool_name, const ToolAnnotations& annotations) {
+  for (auto& t : tools_) {
+    if (t.name == tool_name) {
+      t.annotations = annotations;
+      return;
+    }
+  }
 }
 
 std::optional<Value> McpServer::HandleRequest(const Value& req) const {
@@ -83,7 +96,7 @@ std::optional<Value> McpServer::HandleRequest(const Value& req) const {
   if (method == "initialize") {
     Value caps = Value::Object();
     caps.set("tools", Value::Object());
-    if (!resources_.empty()) caps.set("resources", Value::Object());
+    if (!resources_.empty() || !resource_templates_.empty()) caps.set("resources", Value::Object());
     if (!prompts_.empty()) caps.set("prompts", Value::Object());
 
     Value server_info = Value::Object();
@@ -108,6 +121,14 @@ std::optional<Value> McpServer::HandleRequest(const Value& req) const {
       entry.set("name", Value::Str(t.name));
       entry.set("description", Value::Str(t.description));
       entry.set("inputSchema", t.input_schema);
+      if (t.annotations.has_annotations) {
+        Value ann = Value::Object();
+        ann.set("readOnlyHint", Value::Bool(t.annotations.read_only_hint));
+        ann.set("destructiveHint", Value::Bool(t.annotations.destructive_hint));
+        ann.set("idempotentHint", Value::Bool(t.annotations.idempotent_hint));
+        ann.set("openWorldHint", Value::Bool(t.annotations.open_world_hint));
+        entry.set("annotations", std::move(ann));
+      }
       arr.push_back(std::move(entry));
     }
     Value result = Value::Object();
@@ -164,6 +185,21 @@ std::optional<Value> McpServer::HandleRequest(const Value& req) const {
     return MakeRpcResult(id, std::move(result));
   }
 
+  if (method == "resources/templates/list") {
+    Value arr = Value::Array();
+    for (const auto& rt : resource_templates_) {
+      Value entry = Value::Object();
+      entry.set("uriTemplate", Value::Str(rt.uri_template));
+      entry.set("name", Value::Str(rt.name));
+      entry.set("description", Value::Str(rt.description));
+      entry.set("mimeType", Value::Str(rt.mime_type));
+      arr.push_back(std::move(entry));
+    }
+    Value result = Value::Object();
+    result.set("resourceTemplates", std::move(arr));
+    return MakeRpcResult(id, std::move(result));
+  }
+
   if (method == "resources/read") {
     const Value* params = req.find("params");
     if (!params || !params->is_object()) {
@@ -180,6 +216,23 @@ std::optional<Value> McpServer::HandleRequest(const Value& req) const {
         item.set("uri", Value::Str(r.uri));
         item.set("mimeType", Value::Str(r.mime_type));
         item.set("text", Value::Str(r.reader ? r.reader() : ""));
+
+        Value contents = Value::Array();
+        contents.push_back(std::move(item));
+
+        Value result = Value::Object();
+        result.set("contents", std::move(contents));
+        return MakeRpcResult(id, std::move(result));
+      }
+    }
+    for (const auto& rt : resource_templates_) {
+      if (!rt.matcher_reader) continue;
+      const auto maybe_text = rt.matcher_reader(uri);
+      if (maybe_text.has_value()) {
+        Value item = Value::Object();
+        item.set("uri", Value::Str(uri));
+        item.set("mimeType", Value::Str(rt.mime_type));
+        item.set("text", Value::Str(*maybe_text));
 
         Value contents = Value::Array();
         contents.push_back(std::move(item));

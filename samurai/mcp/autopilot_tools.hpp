@@ -18,13 +18,17 @@
 #include <mutex>
 #include <string>
 
+#include "ban_memory.hpp"
 #include "closed_loop.hpp"
 #include "json.hpp"
 #include "lever_shield.hpp"
+#include "novelty_detector.hpp"
+#include "online_adapter.hpp"
 #include "protocol.hpp"
 #include "rl_explore.hpp"
 #include "rl_policy.hpp"
 #include "safety.hpp"
+#include "variant_memory.hpp"
 
 namespace samurai::mcp {
 
@@ -37,6 +41,7 @@ class AutopilotManager {
   ToolResult HandleRunWindow(const samurai::core::json::Value& args, const SafetyConfig& safety);
   ToolResult HandleStatus(const samurai::core::json::Value& args);
   ToolResult HandleExplain(const samurai::core::json::Value& args);
+  ToolResult HandleNoveltyProbe(const samurai::core::json::Value& args);
   ToolResult HandleReset(const samurai::core::json::Value& args);
 
  private:
@@ -50,6 +55,15 @@ class AutopilotManager {
     samurai::control::LeverShield lever_shield;
     bool lever_shield_enabled = true;
     samurai::control::RlExploreConfig explore;
+    samurai::control::NoveltyDetector novelty;
+    bool novelty_enabled = false;
+    samurai::control::OnlineAdapter online_adapter;
+    bool online_adapt_enabled = false;
+    std::string memory_target_key;
+    std::string variant_memory_path;
+    std::string ban_memory_path;
+    std::string novelty_memory_path;
+    std::string adapter_memory_path;
     double step_horizon = 32.0;
     double ban_pressure = -1.0;
     bool has_last_decision = false;

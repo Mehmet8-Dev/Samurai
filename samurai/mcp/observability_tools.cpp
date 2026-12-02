@@ -1,10 +1,18 @@
 #include "observability_tools.hpp"
 
 #include <arpa/inet.h>
+#include <poll.h>
+#include <sys/socket.h>
+#include <unistd.h>
+#include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
+#include <iomanip>
+#include <map>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -537,6 +545,410 @@ ToolResult HandleSafetyPolicy(const Value& args, const SafetyConfig& safety) {
   out.set("max_timeout_s", Value::Int(eff.max_timeout_s));
   out.set("allowed_workers", std::move(workers_arr));
   out.set("allowed_protocols", std::move(protos_arr));
+  return MakeToolSuccess(std::move(out));
+}
+
+namespace {
+
+std::string LowerCopyObs(std::string s) {
+  for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+  return s;
+}
+
+std::string OptStrObs(const Value& obj, const char* key, const std::string& def = "") {
+  if (const Value* v = obj.find(key); v && v->is_string()) return v->as_string(def);
+  return def;
+}
+
+Value ParsePrometheusExposition(const std::string& raw, const std::string& filter, std::size_t max_samples) {
+  struct Fam {
+    std::string help;
+    std::string type;
+    std::vector<Value> samples;
+  };
+  std::map<std::string, Fam> fams;
+  std::size_t total_samples = 0;
+
+  std::istringstream iss(raw);
+  std::string line;
+  while (std::getline(iss, line)) {
+    if (!line.empty() && line.back() == '\r') line.pop_back();
+    if (line.empty()) continue;
+    if (line.rfind("# HELP ", 0) == 0) {
+      std::string rest = line.substr(7);
+      auto sp = rest.find(' ');
+      if (sp != std::string::npos) fams[rest.substr(0, sp)].help = rest.substr(sp + 1);
+      continue;
+    }
+    if (line.rfind("# TYPE ", 0) == 0) {
+      std::string rest = line.substr(7);
+      auto sp = rest.find(' ');
+      if (sp != std::string::npos) fams[rest.substr(0, sp)].type = rest.substr(sp + 1);
+      continue;
+    }
+    if (line[0] == '#') continue;
+
+    // Parse metric[{labels}] value [ts]
+    std::size_t lb = line.find('{');
+    std::size_t rb = (lb != std::string::npos) ? line.find('}', lb) : std::string::npos;
+    std::string name;
+    std::string labels_str;
+    std::string rest;
+    if (lb != std::string::npos && rb != std::string::npos) {
+      name = line.substr(0, lb);
+      labels_str = line.substr(lb + 1, rb - lb - 1);
+      rest = line.substr(rb + 1);
+    } else {
+      auto sp = line.find(' ');
+      if (sp == std::string::npos) sp = line.find('\t');
+      if (sp == std::string::npos) continue;
+      name = line.substr(0, sp);
+      rest = line.substr(sp + 1);
+    }
+    if (!filter.empty() && LowerCopyObs(name).find(filter) == std::string::npos) continue;
+
+    std::istringstream vss(rest);
+    double val = 0.0;
+    if (!(vss >> val)) continue;
+
+    if (total_samples < max_samples) {
+      Value samp = Value::Object();
+      if (!labels_str.empty()) samp.set("labels", Value::Str(labels_str));
+      samp.set("value", Value::Double(val));
+      fams[name].samples.push_back(std::move(samp));
+      ++total_samples;
+    }
+  }
+
+  Value families = Value::Array();
+  for (auto& [fname, fam] : fams) {
+    if (!filter.empty() && LowerCopyObs(fname).find(filter) == std::string::npos) continue;
+    if (fam.samples.empty() && fam.help.empty() && fam.type.empty()) continue;
+    Value fo = Value::Object();
+    fo.set("name", Value::Str(fname));
+    if (!fam.type.empty()) fo.set("type", Value::Str(fam.type));
+    if (!fam.help.empty()) fo.set("help", Value::Str(fam.help));
+    Value sa = Value::Array();
+    for (auto& s : fam.samples) sa.push_back(std::move(s));
+    fo.set("samples", std::move(sa));
+    families.push_back(std::move(fo));
+  }
+
+  Value out = Value::Object();
+  out.set("family_count", Value::Int(static_cast<std::int64_t>(families.elements().size())));
+  out.set("sample_count", Value::Int(static_cast<std::int64_t>(total_samples)));
+  out.set("families", std::move(families));
+  return out;
+}
+
+std::string HtmlEscapeObs(const std::string& s) {
+  std::string o;
+  o.reserve(s.size() + 8);
+  for (char c : s) {
+    if (c == '&') o += "&amp;";
+    else if (c == '<') o += "&lt;";
+    else if (c == '>') o += "&gt;";
+    else if (c == '"') o += "&quot;";
+    else o.push_back(c);
+  }
+  return o;
+}
+
+}  // namespace
+
+ToolResult HandleTelemetryMetrics(const Value& args, const SafetyConfig& safety) {
+  namespace fs = std::filesystem;
+  std::string err;
+  const SafetyConfig eff = EffectiveSafetyConfig(args, safety, &err);
+  if (!err.empty()) return MakeToolError(err);
+
+  const std::string source = LowerCopyObs(OptStrObs(args, "source", "master"));
+  const std::string filter = LowerCopyObs(OptStrObs(args, "filter", ""));
+  const std::size_t max_samples = static_cast<std::size_t>(
+      std::clamp<std::int64_t>(args.find("max_samples") ? args.find("max_samples")->as_int(250) : 250, 1, 2000));
+
+  if (source == "master") {
+    const std::string raw_host = OptStrObs(args, "host", "127.0.0.1");
+    std::string resolved_ip;
+    auto chk = ResolveMcpTarget(raw_host, eff, resolved_ip);
+    if (!chk.ok) return MakeToolError("Target safety gate rejected host: " + chk.reason);
+    const int port = static_cast<int>(args.find("port") ? args.find("port")->as_int(8089) : 8089);
+    if (port < 1 || port > 65535) return MakeToolError("port must be 1..65535");
+    const std::string scheme = LowerCopyObs(OptStrObs(args, "scheme", "http"));
+    const std::string url = scheme + "://" + resolved_ip + ":" + std::to_string(port) + "/metrics";
+
+    samurai::core::http::HttpOptions opts;
+    opts.method = "GET";
+    opts.accept = "text/plain";
+    opts.bearer = OptStrObs(args, "auth_token", "");
+    opts.insecure = args.find("insecure") && args.find("insecure")->as_bool(false);
+    opts.timeout_s = 5;
+    const auto resp = samurai::core::http::Request(url, opts);
+    if (!resp.ok || resp.status >= 400) {
+      return MakeToolError(resp.ok ? ("HTTP " + std::to_string(resp.status) + " from /metrics")
+                                   : ("Failed to scrape /metrics: " + resp.error));
+    }
+    Value parsed = ParsePrometheusExposition(resp.body, filter, max_samples);
+    parsed.set("source", Value::Str("master"));
+    parsed.set("url", Value::Str(url));
+    return MakeToolSuccess(std::move(parsed));
+  }
+
+  if (source == "textfile") {
+    std::string path = OptStrObs(args, "path", "");
+    std::error_code ec;
+    if (path.empty()) {
+      if (fs::is_directory("monitoring/textfile", ec)) {
+        for (const auto& ent : fs::directory_iterator("monitoring/textfile", ec)) {
+          if (ent.is_regular_file(ec) && ent.path().extension() == ".prom") {
+            path = ent.path().string();
+            break;
+          }
+        }
+      }
+    }
+    if (path.empty() || !fs::is_regular_file(path, ec)) {
+      Value empty_out = Value::Object();
+      empty_out.set("source", Value::Str("textfile"));
+      empty_out.set("found", Value::Bool(false));
+      empty_out.set("path", path.empty() ? Value::Null() : Value::Str(path));
+      empty_out.set("family_count", Value::Int(0));
+      empty_out.set("sample_count", Value::Int(0));
+      empty_out.set("families", Value::Array());
+      return MakeToolSuccess(std::move(empty_out));
+    }
+    std::ifstream in(path);
+    std::ostringstream ss;
+    ss << in.rdbuf();
+    Value parsed = ParsePrometheusExposition(ss.str(), filter, max_samples);
+    parsed.set("source", Value::Str("textfile"));
+    parsed.set("found", Value::Bool(true));
+    parsed.set("path", Value::Str(path));
+    return MakeToolSuccess(std::move(parsed));
+  }
+
+  if (source == "ipfix_listen") {
+    const int listen_port = static_cast<int>(args.find("port") ? args.find("port")->as_int(0) : 0);
+    if (listen_port < 0 || listen_port > 65535) return MakeToolError("port must be 0..65535");
+    const int timeout_ms = static_cast<int>(
+        std::clamp<std::int64_t>(args.find("timeout_ms") ? args.find("timeout_ms")->as_int(500) : 500, 50, 5000));
+    const bool netflow_v9 = args.find("netflow_v9") && args.find("netflow_v9")->as_bool(false);
+    const bool self_test = args.find("self_test") ? args.find("self_test")->as_bool(true) : (listen_port == 0);
+
+    const int fd = ::socket(AF_INET, SOCK_DGRAM, 0);
+    if (fd < 0) return MakeToolError("Failed to create UDP socket");
+
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(static_cast<std::uint16_t>(listen_port));
+    ::inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+    if (::bind(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
+      const std::string berr = std::strerror(errno);
+      ::close(fd);
+      return MakeToolError("Failed to bind 127.0.0.1 UDP socket: " + berr);
+    }
+    socklen_t alen = sizeof(addr);
+    ::getsockname(fd, reinterpret_cast<sockaddr*>(&addr), &alen);
+    const int bound_port = static_cast<int>(ntohs(addr.sin_port));
+
+    if (self_test) {
+      samurai::telemetry::ExporterConfig ecfg;
+      ecfg.collector_ip = "127.0.0.1";
+      ecfg.collector_port = static_cast<std::uint16_t>(bound_port);
+      ecfg.enable_netflow_v9 = netflow_v9;
+      samurai::telemetry::IpfixExporter exporter(ecfg);
+      if (exporter.InitSocket()) {
+        samurai::telemetry::SamuraiFlowRecord rec{};
+        ::inet_pton(AF_INET, "10.0.0.1", &rec.key.src_ip);
+        ::inet_pton(AF_INET, "10.0.0.2", &rec.key.dst_ip);
+        rec.key.src_port = htons(50000);
+        rec.key.dst_port = htons(443);
+        rec.key.protocol = 6;
+        rec.packet_count = 42;
+        rec.byte_count = 26880;
+        const auto now_s = static_cast<std::uint32_t>(
+            std::chrono::duration_cast<std::chrono::seconds>(
+                std::chrono::system_clock::now().time_since_epoch())
+                .count());
+        (void)exporter.ExportRecords(&rec, 1, now_s, 1000);
+        exporter.CloseSocket();
+      }
+    }
+
+    pollfd pfd{fd, POLLIN, 0};
+    const int pr = ::poll(&pfd, 1, timeout_ms);
+    Value out = Value::Object();
+    out.set("source", Value::Str("ipfix_listen"));
+    out.set("listen_ip", Value::Str("127.0.0.1"));
+    out.set("listen_port", Value::Int(bound_port));
+    out.set("self_test", Value::Bool(self_test));
+
+    if (pr > 0 && (pfd.revents & POLLIN)) {
+      std::uint8_t buf[2048];
+      const ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
+      out.set("packet_received", Value::Bool(n >= 16));
+      out.set("bytes_received", Value::Int(n));
+      if (n >= 16) {
+        const std::uint16_t ver = static_cast<std::uint16_t>((buf[0] << 8) | buf[1]);
+        const std::uint16_t len_or_cnt = static_cast<std::uint16_t>((buf[2] << 8) | buf[3]);
+        out.set("header_version", Value::Int(ver));
+        out.set("format", Value::Str(ver == 10 ? "ipfix_v10" : (ver == 9 ? "netflow_v9" : "unknown")));
+        out.set("header_len_or_count", Value::Int(len_or_cnt));
+      }
+    } else {
+      out.set("packet_received", Value::Bool(false));
+      out.set("bytes_received", Value::Int(0));
+    }
+    ::close(fd);
+    return MakeToolSuccess(std::move(out));
+  }
+
+  return MakeToolError("source must be 'master', 'textfile', or 'ipfix_listen'");
+}
+
+ToolResult HandleReportGenerate(const Value& args) {
+  namespace fs = std::filesystem;
+  std::error_code ec;
+  const std::string action = LowerCopyObs(OptStrObs(args, "action", "generate"));
+
+  if (action == "list_artifacts") {
+    Value arr = Value::Array();
+    for (const char* dir : {"artifacts", "artifacts/reports", "artifacts/rfc"}) {
+      if (!fs::is_directory(dir, ec)) continue;
+      for (const auto& ent : fs::directory_iterator(dir, ec)) {
+        if (!ent.is_regular_file(ec)) continue;
+        const std::string ext = ent.path().extension().string();
+        if (ext != ".json" && ext != ".yaml" && ext != ".yml" && ext != ".md" && ext != ".html") continue;
+        Value item = Value::Object();
+        item.set("name", Value::Str(ent.path().filename().string()));
+        item.set("path", Value::Str(ent.path().string()));
+        item.set("size_bytes", Value::Int(static_cast<std::int64_t>(fs::file_size(ent.path(), ec))));
+        arr.push_back(std::move(item));
+      }
+    }
+    Value out = Value::Object();
+    out.set("action", Value::Str("list_artifacts"));
+    out.set("count", Value::Int(static_cast<std::int64_t>(arr.elements().size())));
+    out.set("artifacts", std::move(arr));
+    return MakeToolSuccess(std::move(out));
+  }
+
+  if (action != "generate") {
+    return MakeToolError("action must be 'generate' or 'list_artifacts'");
+  }
+
+  Value report_obj = Value::Object();
+  if (const Value* rr = args.find("run_report"); rr && rr->is_object()) {
+    report_obj = *rr;
+  } else if (const Value* cand = args.find("candidate"); cand && cand->is_object()) {
+    report_obj = *cand;
+  } else {
+    const std::string art_path = OptStrObs(args, "artifact_path", "");
+    if (!art_path.empty()) {
+      std::ifstream in(art_path);
+      if (!in.is_open()) return MakeToolError("Unable to open artifact_path: " + art_path);
+      std::ostringstream ss;
+      ss << in.rdbuf();
+      const auto parsed = samurai::core::json::Parse(ss.str());
+      if (!parsed.ok || !parsed.value.is_object()) {
+        return MakeToolError("artifact_path must contain a JSON object");
+      }
+      report_obj = parsed.value;
+    } else {
+      return MakeToolError("Provide run_report, candidate, or artifact_path");
+    }
+  }
+
+  const std::string format = LowerCopyObs(OptStrObs(args, "format", "markdown"));
+  if (format != "markdown" && format != "html" && format != "json") {
+    return MakeToolError("format must be 'markdown', 'html', or 'json'");
+  }
+  const std::string title = OptStrObs(args, "title", "Samurai Performance & Resilience Report");
+
+  const double actual_rps = ExtractNumber(report_obj, {"actual_rps", "rps", "achieved_rps"}, 0.0);
+  const double sent = ExtractNumber(report_obj, {"sent", "packets_sent", "requests_sent"}, 0.0);
+  const double errors = ExtractNumber(report_obj, {"errors", "error_count"}, 0.0);
+  const double loss_pct = ExtractNumber(report_obj, {"wire_loss_est_pct", "wire_loss_pct"}, 0.0);
+  const double p95 = ExtractNumber(report_obj, {"latency_p95_ms", "p95_ms"}, -1.0);
+  const double p99 = ExtractNumber(report_obj, {"latency_p99_ms", "p99_ms", "l7_request_latency_p99_ms"}, -1.0);
+  const double rate_acc = ExtractNumber(report_obj, {"rate_accuracy_pct"}, -1.0);
+
+  Value cmp_summary = Value::Null();
+  if (const Value* base = args.find("baseline"); base && base->is_object()) {
+    Value cmp_args = Value::Object();
+    cmp_args.set("baseline", *base);
+    cmp_args.set("candidate", report_obj);
+    auto cmp_res = HandleCompareRuns(cmp_args);
+    if (!cmp_res.is_error) cmp_summary = std::move(cmp_res.payload);
+  }
+
+  std::string rendered;
+  if (format == "json") {
+    Value j = Value::Object();
+    j.set("title", Value::Str(title));
+    j.set("actual_rps", Value::Double(actual_rps));
+    j.set("sent", Value::Double(sent));
+    j.set("errors", Value::Double(errors));
+    j.set("wire_loss_est_pct", Value::Double(loss_pct));
+    if (p95 >= 0.0) j.set("latency_p95_ms", Value::Double(p95));
+    if (p99 >= 0.0) j.set("latency_p99_ms", Value::Double(p99));
+    if (rate_acc >= 0.0) j.set("rate_accuracy_pct", Value::Double(rate_acc));
+    if (!cmp_summary.is_null()) j.set("comparison", cmp_summary);
+    rendered = j.dump();
+  } else if (format == "markdown") {
+    std::ostringstream md;
+    md << std::fixed << std::setprecision(2)
+       << "# " << title << "\n\n"
+       << "| Metric | Value |\n| :--- | :--- |\n"
+       << "| Achieved RPS | " << actual_rps << " |\n"
+       << "| Total Sent | " << static_cast<long long>(sent) << " |\n"
+       << "| Errors | " << static_cast<long long>(errors) << " |\n"
+       << "| Wire Loss (%) | " << std::setprecision(4) << loss_pct << "% |\n";
+    if (rate_acc >= 0.0) md << "| Rate Accuracy (%) | " << std::setprecision(2) << rate_acc << "% |\n";
+    if (p95 >= 0.0) md << "| P95 Latency (ms) | " << p95 << " |\n";
+    if (p99 >= 0.0) md << "| P99 Latency (ms) | " << p99 << " |\n";
+    if (!cmp_summary.is_null()) {
+      const std::string status = OptStrObs(cmp_summary, "overall_status", "unknown");
+      md << "\n## Baseline Comparison\n\n- **Overall Status:** `" << status << "`\n";
+    }
+    rendered = md.str();
+  } else {
+    std::ostringstream html;
+    html << std::fixed << std::setprecision(2)
+         << "<!doctype html><html><head><meta charset=\"utf-8\"><title>"
+         << HtmlEscapeObs(title) << "</title></head><body><h1>" << HtmlEscapeObs(title)
+         << "</h1><table border=\"1\" cellpadding=\"6\"><tr><th>Metric</th><th>Value</th></tr>"
+         << "<tr><td>Achieved RPS</td><td>" << actual_rps << "</td></tr>"
+         << "<tr><td>Total Sent</td><td>" << static_cast<long long>(sent) << "</td></tr>"
+         << "<tr><td>Errors</td><td>" << static_cast<long long>(errors) << "</td></tr>"
+         << "<tr><td>Wire Loss (%)</td><td>" << std::setprecision(4) << loss_pct << "%</td></tr>";
+    if (p99 >= 0.0) html << "<tr><td>P99 Latency (ms)</td><td>" << std::setprecision(2) << p99 << "</td></tr>";
+    html << "</table></body></html>";
+    rendered = html.str();
+  }
+
+  Value out = Value::Object();
+  out.set("format", Value::Str(format));
+  out.set("title", Value::Str(title));
+  out.set("content", Value::Str(rendered));
+  out.set("written", Value::Bool(false));
+
+  const std::string output_path = OptStrObs(args, "output_path", "");
+  if (!output_path.empty()) {
+    if (output_path.find("..") != std::string::npos ||
+        (output_path.front() == '/' && output_path.rfind("/tmp/", 0) != 0)) {
+      return MakeToolError("output_path must be a relative workspace path or /tmp/... without '..'");
+    }
+    const fs::path p(output_path);
+    if (p.has_parent_path()) fs::create_directories(p.parent_path(), ec);
+    std::ofstream f(p, std::ios::binary | std::ios::trunc);
+    if (!f.is_open()) return MakeToolError("Failed to write report to: " + output_path);
+    f << rendered;
+    if (!f.good()) return MakeToolError("I/O error writing report to: " + output_path);
+    out.set("written", Value::Bool(true));
+    out.set("output_path", Value::Str(output_path));
+  }
+
   return MakeToolSuccess(std::move(out));
 }
 

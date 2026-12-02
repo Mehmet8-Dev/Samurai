@@ -35,4 +35,7 @@ ToolResult HandleScenarioRun(const samurai::core::json::Value& args, const Safet
 // Evaluate a Scenario SLA specification in-process via evaluate_sla_native().
 ToolResult HandleScenarioEvaluateSla(const samurai::core::json::Value& args);
 
+// Validate and save a Scenario JSON spec to disk, or diff two Scenario specs.
+ToolResult HandleScenarioValidateSave(const samurai::core::json::Value& args);
+
 }  // namespace samurai::mcp

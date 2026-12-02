@@ -16,6 +16,12 @@ set(_slugs
   "samurai-k8s-cloud-scale"
   "samurai-preflight-diagnostics"
   "samurai-telemetry-audit"
+  "samurai-rl-continual-memory"
+  "samurai-gpu-kernel-bypass"
+  "samurai-waf-evasion-lab"
+  "samurai-config-tuning"
+  "samurai-cluster-security-ha"
+  "samurai-regression-reporting"
 )
 
 set(_out "#pragma once\n\n")

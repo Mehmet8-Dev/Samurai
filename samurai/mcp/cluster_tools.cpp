@@ -51,7 +51,8 @@ bool OptBool(const Value& obj, const char* key, bool def) {
 }
 
 std::string ResolveToken(const Value& args, bool write_op) {
-  const std::string explicit_tok = OptStr(args, "auth_token", "");
+  std::string explicit_tok = OptStr(args, "auth_token", "");
+  if (explicit_tok.empty()) explicit_tok = OptStr(args, "token", "");
   if (!explicit_tok.empty()) return explicit_tok;
   if (write_op) {
     if (const char* t = std::getenv("SAMURAI_MANAGEMENT_API_ADMIN_TOKEN"); t && t[0]) return t;

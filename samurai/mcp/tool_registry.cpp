@@ -7,13 +7,16 @@
 #include <string>
 #include <vector>
 
+#include "config_tools.hpp"
 #include "diagnostics_tools.hpp"
 #include "discovery_tools.hpp"
 #include "embedded_skills.hpp"
 #include "extended_tools.hpp"
 #include "observability_tools.hpp"
+#include "rl_tools.hpp"
 #include "runtime_tools.hpp"
 #include "scenario_tools.hpp"
+#include "security_tools.hpp"
 
 namespace samurai::mcp {
 
@@ -153,6 +156,17 @@ void AddAllowTargetProps(Value& props) {
       "Explicit per-call authorization for an external/enterprise target (IPv4, CIDR like 203.0.113.0/24, or hostname/wildcard domain like api.example.com). Public targets stay fail-closed unless explicitly authorized via allow_target/allow_targets or SAMURAI_MCP_ALLOW_TARGETS (SAMURAI_MCP_DENY_TARGETS always wins)."));
   props.set("allow_targets", PropArray(
       "Array of explicitly authorized external/enterprise targets (IPv4, CIDR, or domain/hostname) for this call.", "string"));
+}
+
+Value BuildClusterDiscoverProps() {
+  Value props = Value::Object();
+  props.set("host", PropStr("Private/loopback IPv4 (or allow_target-authorized) address of samurai_master (default: 127.0.0.1)."));
+  AddAllowTargetProps(props);
+  props.set("port", PropInt("Management API HTTP port (default: 8089)."));
+  props.set("auth_token", PropStr("Optional Bearer token (falls back to SAMURAI_MANAGEMENT_API_*_TOKEN)."));
+  props.set("include_events", PropBool("Include /v1/cluster/events log (default: false)."));
+  props.set("include_metrics", PropBool("Include Prometheus /metrics scrape (default: false)."));
+  return props;
 }
 
 }  // namespace
@@ -309,24 +323,17 @@ void RegisterAllTools(McpServer& server,
 
   // 7. Cluster service/node/worker/shard discovery (real samurai_master endpoints)
   {
-    Value props = Value::Object();
-    props.set("host", PropStr("Private/loopback IPv4 (or allow_target-authorized) address of samurai_master (default: 127.0.0.1)."));
-    AddAllowTargetProps(props);
-    props.set("port", PropInt("Management API HTTP port (default: 8089)."));
-    props.set("auth_token", PropStr("Optional Bearer token (falls back to SAMURAI_MANAGEMENT_API_*_TOKEN)."));
-    props.set("include_events", PropBool("Include /v1/cluster/events log (default: false)."));
-    props.set("include_metrics", PropBool("Include Prometheus /metrics scrape (default: false)."));
     server.RegisterTool({
         "samurai_cluster_discover",
         "Discover live cluster topology, registered worker nodes, heartbeats, regions, active shards, and optional Prometheus metrics from samurai_master (:8089).",
-        SchemaWithProps(std::move(props)),
+        SchemaWithProps(BuildClusterDiscoverProps()),
         [&cluster, safety](const Value& a) { return cluster.HandleDiscover(a, safety); },
     });
     // Backwards-compatible alias
     server.RegisterTool({
         "samurai_cluster_status",
         "Alias for samurai_cluster_discover: inspect samurai_master /healthz, /v1/cluster/summary, /v1/cluster/workers, and /v1/cluster/shards.",
-        SchemaWithProps(Value::Object()),
+        SchemaWithProps(BuildClusterDiscoverProps()),
         [&cluster, safety](const Value& a) { return cluster.HandleDiscover(a, safety); },
     });
   }
@@ -540,6 +547,19 @@ void RegisterAllTools(McpServer& server,
     props.set("variant_count", PropInt("Categorical request_mix variant count (default: 5)."));
     props.set("explore", PropBool("Enable deterministic Mahoraga RL lever exploration across extra shaping dimensions."));
     props.set("explore_seed", PropInt("Deterministic seed for RL exploration (default: 42)."));
+    props.set("novelty", PropBool("Enable open-vocabulary NoveltyDetector for unmodeled defense detection (default: false)."));
+    props.set("novelty_threshold", PropNum("Novelty residual threshold in [0.05, 0.95] (default: 0.35)."));
+    props.set("novelty_warmup_windows", PropInt("Warmup windows before novelty triggers (default: 3)."));
+    props.set("online_adapt", PropBool("Enable serving-time OnlineAdapter ES fine-tuning with rollback guard (default: false)."));
+    props.set("online_adapt_lr", PropNum("OnlineAdapter ES learning rate (default: 0.10)."));
+    props.set("online_adapt_sigma", PropNum("OnlineAdapter exploration sigma (default: 0.05)."));
+    props.set("online_adapt_max_dev", PropNum("OnlineAdapter max relative RPS deviation clamp (default: 0.30)."));
+    props.set("online_adapt_seed", PropInt("OnlineAdapter RNG seed (default: 1337)."));
+    props.set("memory_target_key", PropStr("Target key (e.g. '127.0.0.1:8080') for persistent RL memory warm-start & sync."));
+    props.set("variant_memory_path", PropStr("Optional JSON file path for VariantMemory persistence."));
+    props.set("ban_memory_path", PropStr("Optional JSON file path for BanMemory persistence."));
+    props.set("novelty_memory_path", PropStr("Optional JSON file path for NoveltyMemory persistence."));
+    props.set("adapter_memory_path", PropStr("Optional JSON file path for AdapterMemory persistence."));
     server.RegisterTool({
         "samurai_autopilot_create",
         "Create a native C++17 Closed-Loop Autopilot / Mahoraga RL Agent session (AIMD, Binary Search, or RL+Shield with optional SRLP MLP/RL^2 GRU policy and LeverShield).",
@@ -774,9 +794,10 @@ void RegisterAllTools(McpServer& server,
     Value props = Value::Object();
     props.set("host", PropStr("samurai_master Management API host (default: 127.0.0.1)."));
     props.set("port", PropInt("samurai_master Management API port (default: 8089)."));
-    props.set("token", PropStr("Optional Bearer token."));
+    props.set("auth_token", PropStr("Optional Bearer token (legacy alias 'token' also accepted)."));
+    props.set("token", PropStr("Legacy alias for auth_token."));
     props.set("include_metrics", PropBool("Include Prometheus /metrics text (default: true)."));
-    props.set("allow_target", PropStr("Optional per-call target authorization."));
+    AddAllowTargetProps(props);
     server.RegisterTool({
         "samurai_cluster_events",
         "Query samurai_master /v1/cluster/events and /metrics for worker health, shard changes, and cluster anomalies.",
@@ -791,7 +812,7 @@ void RegisterAllTools(McpServer& server,
     props.set("queries", PropArray("Optional array of {name, promql} instant queries.", "object"));
     props.set("insecure", PropBool("Skip TLS verification for dev Prometheus endpoints."));
     props.set("timeout_s", PropInt("HTTP timeout in seconds (1..60, default 5)."));
-    props.set("allow_target", PropStr("Optional per-call target authorization."));
+    AddAllowTargetProps(props);
     server.RegisterTool({
         "samurai_sut_probe",
         "Scrape System-Under-Test (SUT) Prometheus /api/v1/query instant metrics (CPU, p99 latency, pool usage) for load correlation.",
@@ -808,9 +829,9 @@ void RegisterAllTools(McpServer& server,
     props.set("max_value", PropNum("Optional maximum allowed PromQL scalar value."));
     props.set("min_value", PropNum("Optional minimum allowed PromQL scalar value."));
     props.set("timeout_s", PropInt("Max wait duration in seconds (1..300, default 30)."));
-    props.set("interval_ms", PropInt("Poll interval in ms (100..10000, default 500)."));
+    props.set("interval_ms", PropInt("Poll interval in ms (100..10000, default: 500)."));
     props.set("insecure", PropBool("Skip TLS verification (dev only)."));
-    props.set("allow_target", PropStr("Optional per-call target authorization."));
+    AddAllowTargetProps(props);
     server.RegisterTool({
         "samurai_sut_wait_healthy",
         "Poll a target HTTP health endpoint and/or Prometheus PromQL threshold until the SUT is healthy or timeout expires.",
@@ -847,7 +868,7 @@ void RegisterAllTools(McpServer& server,
     props.set("observation_domain_id", PropInt("IPFIX Observation Domain ID (default: 1)."));
     props.set("netflow_v9", PropBool("Use NetFlow v9 instead of IPFIX v10 (default: false)."));
     props.set("send_udp", PropBool("Transmit a test IPFIX/NetFlow packet over UDP to collector (default: false)."));
-    props.set("allow_target", PropStr("Optional per-call target authorization."));
+    AddAllowTargetProps(props);
     server.RegisterTool({
         "samurai_ipfix_probe",
         "Build and validate IPFIX (v10) or NetFlow v9 template + flow records via samurai_telemetry, optionally sending a test UDP packet.",
@@ -900,7 +921,7 @@ void RegisterAllTools(McpServer& server,
     props.set("custom_tcp", PropBool("Resolve custom_tcp / AF_XDP wire environment."));
     props.set("wire", PropStr("Optional wire backend (af_xdp, af_packet, dpdk, in_memory)."));
     props.set("timeout_ms", PropInt("TCP reachability timeout in ms (100..10000, default: 1500)."));
-    props.set("allow_target", PropStr("Optional per-call target authorization."));
+    AddAllowTargetProps(props);
     server.RegisterTool({
         "samurai_net_preflight",
         "Dry-run target safety validation, custom_tcp/AF_XDP route+MAC resolution, and non-blocking TCP reachability check.",
@@ -917,7 +938,7 @@ void RegisterAllTools(McpServer& server,
     props.set("replicas", PropInt("Target replica count (required for scale action)."));
     props.set("api_override", PropStr("Optional Kubernetes API base URL (e.g. http://127.0.0.1:8001)."));
     props.set("insecure", PropBool("Skip TLS verification (dev only)."));
-    props.set("allow_target", PropStr("Optional per-call target authorization for api_override."));
+    AddAllowTargetProps(props);
     server.RegisterTool({
         "samurai_k8s_scale",
         "Read or scale a Kubernetes Deployment/StatefulSet replica count via in-cluster serviceaccount or kubectl proxy api_override.",
@@ -947,7 +968,7 @@ void RegisterAllTools(McpServer& server,
     props.set("gtpu_inner_proto", PropStr("GTP-U inner protocol: udp, tcp, or icmp."));
     props.set("timeout_s", PropInt("Wall-clock timeout in seconds (default: 60)."));
     props.set("async", PropBool("Run asynchronously and return job_id."));
-    props.set("allow_target", PropStr("Optional per-call target authorization."));
+    AddAllowTargetProps(props);
     server.RegisterTool({
         "samurai_telco_bench",
         "Execute a strongly-typed 4G/5G carrier-telecom test (GTP-U, PFCP, SCTP, Diameter, SIP/RTP) with TEID and subscriber pool controls.",
@@ -978,6 +999,332 @@ void RegisterAllTools(McpServer& server,
         [](const Value& a) { return HandleScenarioTemplates(a); },
     });
   }
+
+  // 42-45. Mahoraga RL Policy Catalog, Continual Memory, Eval & Novelty Probe
+  {
+    Value props = Value::Object();
+    props.set("dir", PropStr("Optional extra directory to scan for .srlp files."));
+    props.set("filter", PropStr("Optional case-insensitive filename substring filter."));
+    props.set("include_backups", PropBool("Include .bak.srlp files (default: false)."));
+    server.RegisterTool({
+        "samurai_rl_list_policies",
+        "Discover and inspect SRLP RL policy files (MLP vs RL^2 GRU, state_dim, hidden_dim, action_dim) in artifacts/rl/ and $SAMURAI_RL_POLICY_DIR.",
+        SchemaWithProps(std::move(props)),
+        [](const Value& a) { return HandleRlListPolicies(a); },
+    });
+  }
+  {
+    Value props = Value::Object();
+    props.set("action", PropStr("Action: inspect (default) or delete_key.", {"inspect", "delete_key"}));
+    props.set("target_key", PropStr("Optional host:port key filter (required for delete_key)."));
+    props.set("variant_memory_path", PropStr("Optional VariantMemory JSON file path."));
+    props.set("ban_memory_path", PropStr("Optional BanMemory JSON file path."));
+    props.set("novelty_memory_path", PropStr("Optional NoveltyMemory JSON file path."));
+    props.set("adapter_memory_path", PropStr("Optional AdapterMemory JSON file path."));
+    server.RegisterTool({
+        "samurai_rl_memory_inspect",
+        "Inspect or prune per-target Mahoraga RL continual learning stores (VariantMemory, BanMemory, NoveltyMemory, AdapterMemory).",
+        SchemaWithProps(std::move(props)),
+        [](const Value& a) { return HandleRlMemoryInspect(a); },
+    });
+  }
+  {
+    Value props = Value::Object();
+    props.set("policy_path", PropStr("SRLP policy filename or path (default: mahoraga-rl2.srlp)."));
+    props.set("windows", PropArray("Array of RlStateInputs objects for sequential RL^2 GRU dry-run inference.", "object"));
+    props.set("state", PropObj("Single RlStateInputs object (alternative to windows)."));
+    props.set("rps", PropNum("Fallback single-window RPS if neither windows nor state is supplied."));
+    props.set("max_rps", PropNum("Max RPS normalization ceiling (default: 100000)."));
+    server.RegisterTool({
+        "samurai_rl_policy_eval",
+        "Dry-run evaluate an SRLP RL policy (MLP or RL^2 GRU) over one or more state windows via RlPolicy::ProposeFor().",
+        SchemaWithProps(std::move(props)),
+        [](const Value& a) { return HandleRlPolicyEval(a); },
+    });
+  }
+  {
+    Value props = Value::Object();
+    props.set("session_id", PropStr("Autopilot session ID."));
+    props.set("success_ratio", PropNum("Optional 2xx success ratio in [0,1] to fold into NoveltyDetector without stepping RPS."));
+    props.set("rate_limited_ratio", PropNum("Optional 429 ratio in [0,1]."));
+    props.set("overload_ratio", PropNum("Optional 503 ratio in [0,1]."));
+    props.set("conn_drop_ratio", PropNum("Optional connection drop ratio in [0,1]."));
+    props.set("reset_pressure", PropNum("Optional stream reset ratio in [0,1]."));
+    props.set("challenge_rate", PropNum("Optional WAF challenge ratio in [0,1]."));
+    props.set("novelty_threshold", PropNum("Optional residual threshold if enabling NoveltyDetector on demand."));
+    props.set("novelty_warmup_windows", PropInt("Optional warmup windows if enabling NoveltyDetector on demand."));
+    server.RegisterTool({
+        "samurai_autopilot_novelty_probe",
+        "Inspect or probe an Autopilot session's open-vocabulary NoveltyDetector (unexplained loss, graduated levers) and OnlineAdapter rollback status.",
+        SchemaWithProps(std::move(props), {"session_id"}),
+        [&autopilot](const Value& a) { return autopilot.HandleNoveltyProbe(a); },
+    });
+  }
+
+  // 46-49. Hardware GPU/XDP Inspection & Configuration Management
+  {
+    server.RegisterTool({
+        "samurai_gpu_inspect",
+        "Inspect NVIDIA GPUs, PCIe BDFs, BAR1 sizes, nvidia_peermem/vfio_pci modules, Mellanox NICs, and GPU/DOCA/DPDK worker readiness.",
+        EmptyObjectSchema(),
+        [](const Value& a) { return HandleGpuInspect(a); },
+    });
+  }
+  {
+    Value props = Value::Object();
+    props.set("target", PropStr("Optional target IPv4/hostname to resolve route, source IP, and gateway MAC."));
+    props.set("port", PropInt("Optional target port (default: 80)."));
+    AddCustomTcpSchemaProps(props);
+    AddAllowTargetProps(props);
+    server.RegisterTool({
+        "samurai_xdp_inspect",
+        "Inspect Linux AF_XDP / BPF / NIC RX-TX queues, xdp_prog.o availability, local IP, gateway MAC, and custom_tcp wire resolution.",
+        SchemaWithProps(std::move(props)),
+        [safety](const Value& a) { return HandleXdpInspect(a, safety); },
+    });
+  }
+  {
+    Value props = Value::Object();
+    props.set("path", PropStr("Optional path to samurai.conf (auto-discovers $SAMURAI_CONFIG, ./samurai.conf, ~/.config/samurai/samurai.conf, /etc/samurai/samurai.conf)."));
+    server.RegisterTool({
+        "samurai_config_inspect",
+        "Inspect effective Samurai INI configuration and SAMURAI_* environment overrides with sensitive secrets masked.",
+        SchemaWithProps(std::move(props)),
+        [](const Value& a) { return HandleConfigInspect(a); },
+    });
+  }
+  {
+    Value props = Value::Object();
+    props.set("profile", PropStr("Tuning profile preset.", {"balanced", "af_packet", "af_xdp", "dpdk", "gpu_p2p", "doca", "telco", "l7"}));
+    props.set("iface", PropStr("Default NIC interface name (e.g. eth0)."));
+    props.set("log_level", PropStr("Default log level.", {"trace", "debug", "info", "warn", "error"}));
+    props.set("warm_workers", PropBool("Keep warm worker processes across jobs (default: true)."));
+    props.set("wire_abi", PropStr("Wire ABI version.", {"v1", "v3"}));
+    props.set("use_tsc", PropBool("Use RDTSC pacing (default: true)."));
+    props.set("dpdk_port", PropInt("DPDK port ID (default: 0)."));
+    props.set("dpdk_tx_queues", PropInt("DPDK TX queues (default: 1)."));
+    props.set("dpdk_base_core", PropInt("DPDK base core index (default: 2)."));
+    props.set("ipfix_enabled", PropBool("Enable IPFIX export in generated config (default: false)."));
+    props.set("ipfix_collector", PropStr("Authorized IPFIX collector IPv4/hostname (default: 127.0.0.1)."));
+    props.set("ipfix_port", PropInt("IPFIX collector UDP port (default: 4739)."));
+    props.set("ipfix_sample_rate", PropInt("IPFIX 1:N sampling rate (default: 1000)."));
+    props.set("rl_policy", PropStr("Default cluster RL policy name (default: mahoraga)."));
+    props.set("write", PropBool("Write generated INI to output_path (default: false)."));
+    props.set("output_path", PropStr("Safe relative or /tmp/... output path when write=true."));
+    AddAllowTargetProps(props);
+    server.RegisterTool({
+        "samurai_config_generate",
+        "Generate (and optionally save) a validated samurai.conf tuning file for af_packet, af_xdp, dpdk, gpu_p2p, doca, telco, or l7 workloads.",
+        SchemaWithProps(std::move(props)),
+        [safety](const Value& a) { return HandleConfigGenerate(a, safety); },
+    });
+  }
+
+  // 50-53. Control-Plane Security, Auth, CURVE & HA
+  {
+    Value props = Value::Object();
+    props.set("action", PropStr("Action: encode (default) or verify.", {"encode", "verify", "decode"}));
+    props.set("secret", PropStr("HS256 HMAC secret (falls back to SAMURAI_MANAGEMENT_API_JWT_SECRET)."));
+    props.set("role", PropStr("RBAC role claim for encode: admin, operator, or viewer.", {"admin", "operator", "viewer"}));
+    props.set("sub", PropStr("JWT subject claim (default: samurai-mcp)."));
+    props.set("tenant_namespace", PropStr("Optional tenant_namespace isolation claim."));
+    props.set("ttl_s", PropInt("Token lifetime in seconds for encode (10..2592000, default: 3600)."));
+    props.set("claims", PropObj("Optional extra custom JWT claims object."));
+    props.set("token", PropStr("JWT string to decode/verify when action='verify'."));
+    props.set("verify_exp", PropBool("Enforce exp/nbf timestamp checks during verify (default: true)."));
+    server.RegisterTool({
+        "samurai_auth_jwt",
+        "Mint or verify scoped HS256 RBAC JWTs (admin/operator/viewer, tenant_namespace) for samurai_master Management API.",
+        SchemaWithProps(std::move(props)),
+        [](const Value& a) { return HandleAuthJwt(a); },
+    });
+  }
+  {
+    Value props = Value::Object();
+    props.set("action", PropStr("Action: generate (default) or derive_public.", {"generate", "derive_public"}));
+    props.set("secret_key", PropStr("40-char Z85 CURVE secret key (required when action='derive_public')."));
+    server.RegisterTool({
+        "samurai_curve_keygen",
+        "Generate a fresh ZeroMQ CURVE Z85 keypair or derive the public key from a secret key for encrypted master-slave control.",
+        SchemaWithProps(std::move(props)),
+        [](const Value& a) { return HandleCurveKeygen(a); },
+    });
+  }
+  {
+    Value props = Value::Object();
+    props.set("path", PropStr("Path to RbacAuditLog JSONL file."));
+    props.set("role", PropStr("Optional role filter (admin, operator, viewer)."));
+    props.set("action", PropStr("Optional action substring filter."));
+    props.set("tenant", PropStr("Optional tenant/tenant_namespace filter."));
+    props.set("allowed", PropBool("Optional allowed=true/false filter."));
+    props.set("limit", PropInt("Max recent matching entries to return (1..500, default: 50)."));
+    server.RegisterTool({
+        "samurai_audit_query",
+        "Verify SHA-256 hash chain integrity of an RbacAuditLog JSONL file and query/filter audit entries by role, action, tenant, or verdict.",
+        SchemaWithProps(std::move(props), {"path"}),
+        [](const Value& a) { return HandleAuditQuery(a); },
+    });
+  }
+  {
+    Value props = Value::Object();
+    props.set("backend", PropStr("HA elector backend: file, redis, or static.", {"file", "redis", "static"}));
+    props.set("lease_path", PropStr("File lease path for backend='file' (default: /tmp/samurai_master.lease)."));
+    props.set("redis_url", PropStr("Redis URL for backend='redis' (default: redis://127.0.0.1:6379/0)."));
+    props.set("lease_key", PropStr("Redis lease key for backend='redis' (default: samurai:ha:leader)."));
+    props.set("node_id", PropStr("Node ID for backend='static' (default: master-1)."));
+    props.set("peers", PropStr("Comma-separated peer node IDs for backend='static'."));
+    AddAllowTargetProps(props);
+    server.RegisterTool({
+        "samurai_cluster_ha_status",
+        "Inspect Samurai HA leader election status across file-lease, Redis-lease (fail-closed), or static lexical-min electors.",
+        SchemaWithProps(std::move(props)),
+        [safety](const Value& a) { return HandleClusterHaStatus(a, safety); },
+    });
+  }
+
+  // 54-57. Target Fingerprinting, Scenario Save/Diff, Telemetry Metrics & Reporting
+  {
+    Value props = Value::Object();
+    props.set("target", PropStr("Private/loopback IPv4, host.docker.internal, or allow_target-authorized public IPv4/hostname."));
+    AddAllowTargetProps(props);
+    props.set("scheme", PropStr("URL scheme: http or https (default: http).", {"http", "https"}));
+    props.set("port", PropInt("Target TCP port (default: 80 for http, 443 for https)."));
+    props.set("host_header", PropStr("Optional HTTP Host header / TLS SNI override."));
+    props.set("auth_token", PropStr("Optional Bearer token for authenticated endpoints."));
+    props.set("probe_paths", PropArray("Optional HTTP paths to fingerprint (up to 8; default: ['/', '/healthz', '/api/health']).", "string"));
+    props.set("connect_timeout_ms", PropInt("TCP connect timeout in ms (50..5000, default: 500)."));
+    props.set("request_timeout_ms", PropInt("HTTP/TLS read timeout in ms (100..10000, default: 1500)."));
+    server.RegisterTool({
+        "samurai_target_fingerprint",
+        "Fail-closed lightweight HTTP/HTTPS & TLS/ALPN fingerprinting to detect server stack, WAF/CDN headers, rate-limit headers, and Autopilot recommendations.",
+        SchemaWithProps(std::move(props), {"target"}),
+        [safety](const Value& a) { return HandleTargetFingerprint(a, safety); },
+    });
+  }
+  {
+    Value props = Value::Object();
+    props.set("action", PropStr("Action: save (default), validate, or diff.", {"save", "validate", "diff"}));
+    props.set("scenario", PropObj("Inline Scenario JSON object (for save/validate)."));
+    props.set("scenario_file", PropStr("Scenario JSON file path (alternative to inline scenario)."));
+    props.set("output_path", PropStr("Safe relative or /tmp/... .json output path (required when action='save')."));
+    props.set("scenario_a", PropObj("Baseline inline Scenario JSON (for action='diff')."));
+    props.set("scenario_a_file", PropStr("Baseline Scenario JSON file path (for action='diff')."));
+    props.set("scenario_b", PropObj("Candidate inline Scenario JSON (for action='diff')."));
+    props.set("scenario_b_file", PropStr("Candidate Scenario JSON file path (for action='diff')."));
+    server.RegisterTool({
+        "samurai_scenario_validate_save",
+        "Validate and atomically save a Scenario Engine JSON spec to disk, or structurally diff two Scenario specs (flows, steps, load_model).",
+        SchemaWithProps(std::move(props)),
+        [](const Value& a) { return HandleScenarioValidateSave(a); },
+    });
+  }
+  {
+    Value props = Value::Object();
+    props.set("source", PropStr("Telemetry source: master (/metrics), textfile (.prom), or ipfix_listen (loopback UDP probe).", {"master", "textfile", "ipfix_listen"}));
+    props.set("host", PropStr("samurai_master host when source='master' (default: 127.0.0.1)."));
+    props.set("port", PropInt("Port (8089 for master, or UDP listen port 0..65535 for ipfix_listen)."));
+    props.set("scheme", PropStr("http or https for source='master'.", {"http", "https"}));
+    props.set("auth_token", PropStr("Optional Bearer token for source='master'."));
+    props.set("insecure", PropBool("Skip TLS verification for source='master'."));
+    props.set("path", PropStr("Path to .prom textfile when source='textfile' (auto-discovers monitoring/textfile/*.prom if omitted)."));
+    props.set("filter", PropStr("Optional case-insensitive metric name substring filter."));
+    props.set("max_samples", PropInt("Max Prometheus samples returned (1..2000, default: 250)."));
+    props.set("self_test", PropBool("Emit a self-test IPFIX/NetFlow packet to the loopback UDP listener (source='ipfix_listen')."));
+    props.set("netflow_v9", PropBool("Use NetFlow v9 for ipfix_listen self_test."));
+    props.set("timeout_ms", PropInt("UDP poll timeout in ms for ipfix_listen (50..5000, default: 500)."));
+    AddAllowTargetProps(props);
+    server.RegisterTool({
+        "samurai_telemetry_metrics",
+        "Parse Prometheus exposition metrics from samurai_master or monitoring/textfile/*.prom into JSON, or run a loopback UDP IPFIX/NetFlow reception check.",
+        SchemaWithProps(std::move(props)),
+        [safety](const Value& a) { return HandleTelemetryMetrics(a, safety); },
+    });
+  }
+  {
+    Value props = Value::Object();
+    props.set("action", PropStr("Action: generate (default) or list_artifacts.", {"generate", "list_artifacts"}));
+    props.set("format", PropStr("Output format: markdown (default), html, or json.", {"markdown", "html", "json"}));
+    props.set("title", PropStr("Report title."));
+    props.set("run_report", PropObj("Run report JSON object (samurai.run_report.v1 or benchmark output)."));
+    props.set("candidate", PropObj("Candidate run report/stats JSON object."));
+    props.set("baseline", PropObj("Optional baseline run report/stats JSON object for delta comparison."));
+    props.set("artifact_path", PropStr("Optional JSON artifact file path to render."));
+    props.set("output_path", PropStr("Optional safe relative or /tmp/... path to save the rendered report."));
+    server.RegisterTool({
+        "samurai_report_generate",
+        "List saved artifacts or render Markdown/HTML/JSON executive performance reports from run reports and baseline comparisons.",
+        SchemaWithProps(std::move(props)),
+        [](const Value& a) { return HandleReportGenerate(a); },
+    });
+  }
+
+  // Apply MCP ToolAnnotations across all 57 tools.
+  const ToolAnnotations kReadOnlyLocal{true, true, false, true, false};
+  const ToolAnnotations kReadOnlyOpenWorld{true, true, false, true, true};
+  const ToolAnnotations kMutatingSafe{true, false, false, false, false};
+  const ToolAnnotations kMutatingLive{true, false, true, false, true};
+
+  for (const char* name : {
+           "samurai_list_workers", "samurai_list_profiles",
+           "samurai_bench_tcp_flows", "samurai_bench_l7_userspace",
+           "samurai_cluster_plan_shards", "samurai_autopilot_status",
+           "samurai_autopilot_explain", "samurai_scenario_compile",
+           "samurai_scenario_evaluate_sla", "samurai_scenario_templates",
+           "samurai_job_status", "samurai_job_list",
+           "samurai_evaluate_kpi", "samurai_compare_runs",
+           "samurai_audit_verify", "samurai_safety_policy",
+           "samurai_host_capabilities", "samurai_doctor",
+           "samurai_rl_list_policies", "samurai_rl_policy_eval",
+           "samurai_gpu_inspect", "samurai_config_inspect",
+           "samurai_auth_jwt", "samurai_curve_keygen",
+           "samurai_audit_query"}) {
+    server.SetToolAnnotations(name, kReadOnlyLocal);
+  }
+  for (const char* name : {
+           "samurai_cluster_discover", "samurai_cluster_status",
+           "samurai_cluster_events", "samurai_discover_apis",
+           "samurai_target_fingerprint", "samurai_sut_probe",
+           "samurai_sut_wait_healthy", "samurai_net_preflight",
+           "samurai_xdp_inspect", "samurai_cluster_ha_status"}) {
+    server.SetToolAnnotations(name, kReadOnlyOpenWorld);
+  }
+  for (const char* name : {
+           "samurai_autopilot_create", "samurai_autopilot_step",
+           "samurai_autopilot_novelty_probe", "samurai_ipfix_probe",
+           "samurai_telemetry_metrics", "samurai_config_generate",
+           "samurai_scenario_validate_save", "samurai_report_generate",
+           "samurai_rl_memory_inspect"}) {
+    server.SetToolAnnotations(name, kMutatingSafe);
+  }
+  for (const char* name : {
+           "samurai_run_benchmark", "samurai_run_rfc_suite",
+           "samurai_cluster_provision_node", "samurai_cluster_reconfigure",
+           "samurai_cluster_abort", "samurai_cluster_local_mesh",
+           "samurai_cluster_run_job", "samurai_autopilot_run_window",
+           "samurai_autopilot_reset", "samurai_scenario_run",
+           "samurai_job_stop", "samurai_k8s_scale",
+           "samurai_telco_bench"}) {
+    server.SetToolAnnotations(name, kMutatingLive);
+  }
+
+  // Dynamic MCP Resource Template for active Autopilot sessions.
+  server.RegisterResourceTemplate({
+      "samurai://autopilot/{session_id}",
+      "autopilot-session",
+      "Inspect a live Closed-Loop Autopilot / Mahoraga RL session by ID.",
+      "application/json",
+      [&autopilot](const std::string& uri) -> std::optional<std::string> {
+        const std::string prefix = "samurai://autopilot/";
+        if (uri.rfind(prefix, 0) != 0) return std::nullopt;
+        const std::string sid = uri.substr(prefix.size());
+        if (sid.empty()) return std::nullopt;
+        Value args = Value::Object();
+        args.set("session_id", Value::Str(sid));
+        const ToolResult r = autopilot.HandleStatus(args);
+        if (r.is_error) return std::nullopt;
+        return r.payload.dump();
+      },
+  });
 }
 
 void RegisterSkillsAndPrompts(McpServer& server) {
@@ -1039,6 +1386,30 @@ void RegisterSkillsAndPrompts(McpServer& server) {
        "IPFIX (v10) / NetFlow v9 flow telemetry validation, SHA-256 RBAC audit chain verification, and safety policy inspection.",
        {{"collector_ip", "IPFIX/NetFlow collector IPv4.", false},
         {"audit_path", "Path to RBAC audit JSONL file.", false}}},
+      {"samurai-rl-continual-memory", "skills/samurai-rl-continual-memory/SKILL.md",
+       "Mahoraga SRLP policy catalog, dry-run RL^2 GRU evaluation, OnlineAdapter, NoveltyDetector, and Variant/BanMemory management.",
+       {{"policy_path", "SRLP policy filename or path (e.g. mahoraga-rl2.srlp).", false},
+        {"memory_target_key", "Target key (host:port) for persistent memory.", false}}},
+      {"samurai-gpu-kernel-bypass", "skills/samurai-gpu-kernel-bypass/SKILL.md",
+       "NVIDIA GPU BAR1 P2P DMA, AF_XDP/BPF, DPDK HugePages, and BlueField DOCA hardware readiness inspection.",
+       {{"target", "Optional target IPv4 or hostname for XDP route/MAC resolution.", false},
+        {"worker", "Hardware worker (gpu, afxdp, dpdk, doca, afpacket).", false}}},
+      {"samurai-waf-evasion-lab", "skills/samurai-waf-evasion-lab/SKILL.md",
+       "Lightweight HTTP/TLS/ALPN/WAF fingerprinting paired with LeverShield and NoveltyDetector adaptive testing.",
+       {{"target", "Authorized target IPv4 or hostname.", false},
+        {"scheme", "http or https.", false}}},
+      {"samurai-config-tuning", "skills/samurai-config-tuning/SKILL.md",
+       "Inspect SAMURAI_* env vs samurai.conf precedence and generate workload-tuned INI configs.",
+       {{"profile", "Config profile (balanced, af_packet, af_xdp, dpdk, gpu_p2p, doca, telco, l7).", false},
+        {"iface", "Network interface name.", false}}},
+      {"samurai-cluster-security-ha", "skills/samurai-cluster-security-ha/SKILL.md",
+       "HS256 RBAC JWTs, ZeroMQ CURVE Z85 keypairs, RbacAuditLog queries, and static/file/Redis HA leadership status.",
+       {{"role", "JWT RBAC role (admin, operator, viewer).", false},
+        {"backend", "HA backend (file, redis, static).", false}}},
+      {"samurai-regression-reporting", "skills/samurai-regression-reporting/SKILL.md",
+       "Scenario diffing, Prometheus/textfile/IPFIX telemetry parsing, KPI gates, and Markdown/HTML/JSON executive reporting.",
+       {{"format", "Report format (markdown, html, json).", false},
+        {"source", "Telemetry source (master, textfile, ipfix_listen).", false}}},
   };
 
   for (const auto& s : kSkills) {
@@ -1081,6 +1452,55 @@ void RegisterSkillsAndPrompts(McpServer& server) {
         },
     });
   }
+
+  // Register dynamic MCP Resource Templates (skills, async jobs, RL policies).
+  server.RegisterResourceTemplate({
+      "samurai://skills/{slug}",
+      "samurai-skill",
+      "Load a portable Samurai agent skill playbook markdown by slug.",
+      "text/markdown",
+      [kSkills](const std::string& uri) -> std::optional<std::string> {
+        const std::string prefix = "samurai://skills/";
+        if (uri.rfind(prefix, 0) != 0) return std::nullopt;
+        const std::string slug = uri.substr(prefix.size());
+        for (const auto& s : kSkills) {
+          if (slug == s.slug) {
+            std::string embedded = EmbeddedSkillMarkdown(slug);
+            if (embedded.empty()) embedded = std::string("# ") + s.rel_path + "\n\n" + s.desc + "\n";
+            return ReadSkillMarkdown(s.rel_path, embedded);
+          }
+        }
+        return std::nullopt;
+      },
+  });
+  server.RegisterResourceTemplate({
+      "samurai://jobs/{job_id}",
+      "async-soak-job",
+      "Inspect status and telemetry of an async enterprise soak job by job_id.",
+      "application/json",
+      [](const std::string& uri) -> std::optional<std::string> {
+        const std::string prefix = "samurai://jobs/";
+        if (uri.rfind(prefix, 0) != 0) return std::nullopt;
+        const std::string jid = uri.substr(prefix.size());
+        if (jid.empty()) return std::nullopt;
+        Value args = Value::Object();
+        args.set("job_id", Value::Str(jid));
+        const ToolResult r = HandleJobStatus(args);
+        if (r.is_error) return std::nullopt;
+        return r.payload.dump();
+      },
+  });
+  server.RegisterResourceTemplate({
+      "samurai://rl-policies/{name}",
+      "rl-policy-metadata",
+      "Inspect SRLP RL policy metadata (architecture, dimensions) by filename.",
+      "application/json",
+      [](const std::string& uri) -> std::optional<std::string> {
+        const std::string prefix = "samurai://rl-policies/";
+        if (uri.rfind(prefix, 0) != 0) return std::nullopt;
+        return ReadRlPolicyResourceJson(uri.substr(prefix.size()));
+      },
+  });
 }
 
 }  // namespace samurai::mcp

@@ -5,6 +5,7 @@
 #include <cstring>
 #include <dirent.h>
 #include <fcntl.h>
+#include <filesystem>
 #include <fstream>
 #include <netinet/in.h>
 #include <poll.h>
@@ -15,6 +16,7 @@
 #include <unistd.h>
 #include <vector>
 
+#include "../core/net_utils.hpp"
 #include "runtime_tools.hpp"
 #include "setup_tools.hpp"
 
@@ -269,6 +271,177 @@ ToolResult HandleNetPreflight(const Value& args, const SafetyConfig& safety) {
   }
   out.set("custom_tcp", ctcp.summary_json.is_null() ? Value::Object() : ctcp.summary_json);
   if (!ctcp.error.empty()) out.set("custom_tcp_error", Value::Str(ctcp.error));
+  return MakeToolSuccess(std::move(out));
+}
+
+ToolResult HandleGpuInspect(const Value& args) {
+  (void)args;
+  namespace fs = std::filesystem;
+  std::error_code ec;
+
+  Value out = Value::Object();
+  out.set("host", HostMetadataJson());
+
+  const std::string nv_ver = ReadTrimmedFile("/proc/driver/nvidia/version");
+  out.set("nvidia_driver_loaded", Value::Bool(!nv_ver.empty()));
+  if (!nv_ver.empty()) out.set("nvidia_driver_version", Value::Str(nv_ver));
+
+  bool nvidia_peermem = false;
+  bool vfio_pci = false;
+  {
+    std::ifstream mods("/proc/modules");
+    std::string line;
+    while (std::getline(mods, line)) {
+      if (line.rfind("nvidia_peermem ", 0) == 0) nvidia_peermem = true;
+      if (line.rfind("vfio_pci ", 0) == 0) vfio_pci = true;
+    }
+  }
+  out.set("nvidia_peermem_loaded", Value::Bool(nvidia_peermem));
+  out.set("vfio_pci_loaded", Value::Bool(vfio_pci));
+
+  // Enumerate /proc/driver/nvidia/gpus/*/information
+  Value nvidia_gpus = Value::Array();
+  if (fs::is_directory("/proc/driver/nvidia/gpus", ec)) {
+    for (const auto& ent : fs::directory_iterator("/proc/driver/nvidia/gpus", ec)) {
+      if (!ent.is_directory(ec)) continue;
+      Value gpu = Value::Object();
+      gpu.set("bus_id", Value::Str(ent.path().filename().string()));
+      std::ifstream info(ent.path() / "information");
+      std::string line;
+      while (std::getline(info, line)) {
+        const auto colon = line.find(':');
+        if (colon == std::string::npos) continue;
+        std::string k = line.substr(0, colon);
+        std::string v = line.substr(colon + 1);
+        while (!v.empty() && (v.front() == ' ' || v.front() == '\t')) v.erase(v.begin());
+        while (!v.empty() && (v.back() == '\r' || v.back() == '\n' || v.back() == ' ')) v.pop_back();
+        if (k == "Model") gpu.set("model", Value::Str(v));
+        else if (k == "Bus Location") gpu.set("bus_location", Value::Str(v));
+        else if (k == "GPU UUID") gpu.set("uuid", Value::Str(v));
+      }
+      nvidia_gpus.push_back(std::move(gpu));
+    }
+  }
+  out.set("nvidia_gpus", std::move(nvidia_gpus));
+
+  // Scan PCIe devices for NVIDIA (0x10de) and Mellanox (0x15b3) BAR1/resource sizes
+  Value pcie_devices = Value::Array();
+  if (fs::is_directory("/sys/bus/pci/devices", ec)) {
+    for (const auto& ent : fs::directory_iterator("/sys/bus/pci/devices", ec)) {
+      const std::string vendor = ReadTrimmedFile((ent.path() / "vendor").string());
+      if (vendor != "0x10de" && vendor != "0x15b3") continue;
+      Value dev = Value::Object();
+      dev.set("bdf", Value::Str(ent.path().filename().string()));
+      dev.set("vendor", Value::Str(vendor == "0x10de" ? "nvidia" : "mellanox"));
+      dev.set("device_id", Value::Str(ReadTrimmedFile((ent.path() / "device").string())));
+      dev.set("class", Value::Str(ReadTrimmedFile((ent.path() / "class").string())));
+      dev.set("numa_node", Value::Str(ReadTrimmedFile((ent.path() / "numa_node").string())));
+      std::ifstream res_file(ent.path() / "resource");
+      std::string rline;
+      int bar_idx = 0;
+      Value bars = Value::Array();
+      while (std::getline(res_file, rline) && bar_idx < 6) {
+        std::istringstream iss(rline);
+        std::string start_s, end_s, flags_s;
+        if (iss >> start_s >> end_s >> flags_s) {
+          unsigned long long st = 0, en = 0;
+          try {
+            st = std::stoull(start_s, nullptr, 16);
+            en = std::stoull(end_s, nullptr, 16);
+          } catch (...) {}
+          if (en > st) {
+            Value b = Value::Object();
+            b.set("bar", Value::Int(bar_idx));
+            b.set("size_bytes", Value::Int(static_cast<std::int64_t>(en - st + 1ULL)));
+            bars.push_back(std::move(b));
+          }
+        }
+        ++bar_idx;
+      }
+      dev.set("bars", std::move(bars));
+      pcie_devices.push_back(std::move(dev));
+    }
+  }
+  out.set("pcie_accelerators", std::move(pcie_devices));
+
+  Value libs = Value::Object();
+  libs.set("cuda_device_present", Value::Bool(PathExists("/dev/nvidia0") || PathExists("/dev/nvidiactl")));
+  libs.set("infiniband_rdma_present", Value::Bool(PathExists("/dev/infiniband")));
+  libs.set("libgpu_packet_cuda_present",
+           Value::Bool(PathExists("samurai/libgpu_packet_cuda.so") ||
+                       PathExists("/usr/local/lib/libgpu_packet_cuda.so") ||
+                       PathExists("build/libgpu_packet_cuda.so")));
+  libs.set("gpu_worker_bin", Value::Str(FindNativeBinary({"samurai_gpu_worker"})));
+  libs.set("doca_worker_bin", Value::Str(FindNativeBinary({"samurai_doca_worker"})));
+  libs.set("dpdk_worker_bin", Value::Str(FindNativeBinary({"samurai_dpdk_worker"})));
+  out.set("runtime_readiness", std::move(libs));
+
+  return MakeToolSuccess(std::move(out));
+}
+
+ToolResult HandleXdpInspect(const Value& args, const SafetyConfig& safety) {
+  namespace fs = std::filesystem;
+  std::error_code ec;
+
+  std::string err;
+  const SafetyConfig eff = EffectiveSafetyConfig(args, safety, &err);
+  if (!err.empty()) return MakeToolError(err);
+
+  Value out = Value::Object();
+  out.set("bpf_fs_mounted", Value::Bool(PathExists("/sys/fs/bpf")));
+  out.set("xdp_prog_present",
+          Value::Bool(PathExists("samurai/xdp/xdp_prog.o") || PathExists("xdp_prog.o") ||
+                      PathExists("/usr/local/share/samurai/xdp_prog.o")));
+  out.set("xdp_sender_so_present",
+          Value::Bool(PathExists("samurai/xdp_sender.so") || PathExists("samurai/xdp/xdp_sender.so")));
+  out.set("afxdp_worker_bin", Value::Str(FindNativeBinary({"samurai_afxdp_worker"})));
+  out.set("afpacket_worker_bin", Value::Str(FindNativeBinary({"samurai_afpacket_worker"})));
+
+  std::string target_ip = "127.0.0.1";
+  std::string raw_target;
+  if (const Value* tv = args.find("target"); tv && tv->is_string() && !tv->as_string().empty()) {
+    raw_target = tv->as_string();
+    auto chk = ResolveMcpTarget(raw_target, eff, target_ip);
+    if (!chk.ok) {
+      return MakeToolError(std::string("Target safety gate rejected target: ") + chk.reason);
+    }
+  }
+  int port = 80;
+  if (const Value* pv = args.find("port"); pv && pv->is_number()) {
+    port = static_cast<int>(pv->as_int(80));
+  }
+
+  out.set("local_ip", Value::Str(samurai::core::GetLocalIp()));
+  out.set("gateway_mac", Value::Str(samurai::core::GetGatewayMac(raw_target.empty() ? "" : target_ip)));
+
+  auto ctcp = ResolveCustomTcpEnv(args, target_ip, port, true);
+  out.set("resolved_wire_env", ctcp.summary_json.is_null() ? Value::Object() : ctcp.summary_json);
+  if (!ctcp.error.empty()) out.set("wire_env_error", Value::Str(ctcp.error));
+
+  Value nics = Value::Array();
+  if (fs::is_directory("/sys/class/net", ec)) {
+    for (const auto& ent : fs::directory_iterator("/sys/class/net", ec)) {
+      const std::string name = ent.path().filename().string();
+      const std::string base = ent.path().string();
+      Value nic = Value::Object();
+      nic.set("name", Value::Str(name));
+      nic.set("operstate", Value::Str(ReadTrimmedFile(base + "/operstate")));
+      nic.set("mac", Value::Str(ReadTrimmedFile(base + "/address")));
+      nic.set("mtu", Value::Str(ReadTrimmedFile(base + "/mtu")));
+      nic.set("rx_queues", Value::Int(static_cast<std::int64_t>(CountQueueDirs(base + "/queues", "rx-"))));
+      nic.set("tx_queues", Value::Int(static_cast<std::int64_t>(CountQueueDirs(base + "/queues", "tx-"))));
+      nics.push_back(std::move(nic));
+    }
+  }
+  out.set("nics", std::move(nics));
+
+  const std::uint64_t cap_eff = ReadCapEffHex();
+  Value caps = Value::Object();
+  caps.set("cap_net_admin", Value::Bool(HasCap(cap_eff, 12)));
+  caps.set("cap_net_raw", Value::Bool(HasCap(cap_eff, 13)));
+  caps.set("cap_sys_admin", Value::Bool(HasCap(cap_eff, 21)));
+  caps.set("cap_bpf", Value::Bool(HasCap(cap_eff, 39)));
+  out.set("capabilities", std::move(caps));
   return MakeToolSuccess(std::move(out));
 }
 

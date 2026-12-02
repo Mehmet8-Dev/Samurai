@@ -13,5 +13,7 @@ namespace samurai::mcp {
 ToolResult HandleHostCapabilities(const samurai::core::json::Value& args);
 ToolResult HandleDoctor(const samurai::core::json::Value& args);
 ToolResult HandleNetPreflight(const samurai::core::json::Value& args, const SafetyConfig& safety);
+ToolResult HandleGpuInspect(const samurai::core::json::Value& args);
+ToolResult HandleXdpInspect(const samurai::core::json::Value& args, const SafetyConfig& safety);
 
 }  // namespace samurai::mcp

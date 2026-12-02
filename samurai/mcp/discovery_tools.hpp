@@ -19,5 +19,6 @@
 namespace samurai::mcp {
 
 ToolResult HandleDiscoverApis(const samurai::core::json::Value& args, const SafetyConfig& safety);
+ToolResult HandleTargetFingerprint(const samurai::core::json::Value& args, const SafetyConfig& safety);
 
 }  // namespace samurai::mcp
