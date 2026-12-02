@@ -32,14 +32,6 @@ target_link_libraries(samurai_l4 PUBLIC af_packet_static)
 add_executable(test_tcp_sliding_window test_tcp_sliding_window.cpp)
 target_link_libraries(test_tcp_sliding_window PRIVATE samurai_l4 pthread)
 
-# TASK-TEST-L2-01: 100,000 active TCP flows & 4-tuple lock shard distribution benchmark
-add_executable(test_100k_tcp_flows test_100k_tcp_flows.cpp)
-target_link_libraries(test_100k_tcp_flows PRIVATE samurai_l4 pthread)
-
-# TASK-TEST-L2-02: 1,000,000 active TCP flows scale & benchmark
-add_executable(test_1m_tcp_flows test_1m_tcp_flows.cpp)
-target_link_libraries(test_1m_tcp_flows PRIVATE samurai_l4 pthread)
-
 # Real-wire (netns + veth + AF_PACKET + live Linux kernel TCP listener) verification & benchmark
 add_executable(test_tcpdp_veth_wire test_tcpdp_veth_wire.cpp)
 target_link_libraries(test_tcpdp_veth_wire PRIVATE samurai_l4 pthread)

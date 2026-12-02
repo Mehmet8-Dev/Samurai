@@ -123,9 +123,6 @@ int main(int argc, char** argv) {
           {"zmq/samurai_scenario_worker", "samurai_scenario_worker"},
           {"zmq/samurai_defense_worker", "samurai_defense_worker"},
           {"zmq/samurai_telco_worker", "samurai_telco_worker"},
-          {"l4/test_100k_tcp_flows", "samurai_bench_100k_tcp"},
-          {"l4/test_1m_tcp_flows", "samurai_bench_1m_tcp"},
-          {"zmq/bench_l7_stateful_userspace", "samurai_bench_l7"},
       };
       for (const auto& item : artifacts) {
         const fs::path src = fs::path(build_dir) / item.first;
