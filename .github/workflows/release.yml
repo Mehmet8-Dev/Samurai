@@ -84,9 +84,6 @@ jobs:
           cp build/control/daemon/samurai_master "${DIST_DIR}/bin/"
           cp build/control/daemon/samurai_slave "${DIST_DIR}/bin/"
           cp build/zmq/samurai_*_worker "${DIST_DIR}/bin/" || true
-          cp build/l4/test_100k_tcp_flows "${DIST_DIR}/bin/samurai_bench_100k_tcp"
-          cp build/l4/test_1m_tcp_flows "${DIST_DIR}/bin/samurai_bench_1m_tcp"
-          cp build/zmq/bench_l7_stateful_userspace "${DIST_DIR}/bin/samurai_bench_l7"
           cp -r skills "${DIST_DIR}/skills"
           cp README.md LICENSE* "${DIST_DIR}/" 2>/dev/null || true
           tar -czvf "${DIST_DIR}.tar.gz" "${DIST_DIR}"

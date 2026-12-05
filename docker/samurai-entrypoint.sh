@@ -74,9 +74,6 @@ build_host_binaries() {
     samurai_scenario_worker
     samurai_defense_worker
     samurai_telco_worker
-    test_100k_tcp_flows
-    test_1m_tcp_flows
-    bench_l7_stateful_userspace
   )
 
   for opt_dir in gpu_packet_cuda gpu_packet_cuda_defense xdp_sender; do
@@ -94,9 +91,6 @@ build_host_binaries() {
   for w in "${BUILD_DIR}"/zmq/samurai_*_worker; do
     [ -x "$w" ] && cp -f "$w" "${BIN_DIR}/"
   done
-  cp -f "${BUILD_DIR}/l4/test_100k_tcp_flows" "${BIN_DIR}/samurai_bench_100k_tcp"
-  cp -f "${BUILD_DIR}/l4/test_1m_tcp_flows" "${BIN_DIR}/samurai_bench_1m_tcp"
-  cp -f "${BUILD_DIR}/zmq/bench_l7_stateful_userspace" "${BIN_DIR}/samurai_bench_l7"
 
   for so_file in \
     "${BUILD_DIR}/optional/libgpu_packet_cuda.so" \

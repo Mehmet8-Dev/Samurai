@@ -45,7 +45,7 @@ npx -y samurai-net mcp setup --client all --yes
 npx -y samurai-net mcp setup --client claude_code --yes
 
 # Windows PowerShell (Docker Desktop + native %APPDATA% / %USERPROFILE% paths + local host-built image):
-# Automatically builds `samurai:local-v3.5.0` on your machine (`SAMURAI_NATIVE_ARCH=ON`) and injects `--add-host host.docker.internal:host-gateway`.
+# Automatically builds `samurai:local-v3.5.1` on your machine (`SAMURAI_NATIVE_ARCH=ON`) and injects `--add-host host.docker.internal:host-gateway`.
 npx -y samurai-net mcp setup --client antigravity --yes
 npx -y samurai-net mcp setup --client vscode --yes
 npx -y samurai-net mcp setup --client claude_desktop --yes

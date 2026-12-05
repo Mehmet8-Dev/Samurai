@@ -36,9 +36,6 @@ const NATIVE_BUILD_TARGETS = [
   "samurai_scenario_worker",
   "samurai_defense_worker",
   "samurai_telco_worker",
-  "test_100k_tcp_flows",
-  "test_1m_tcp_flows",
-  "bench_l7_stateful_userspace",
 ];
 
 const OPTIONAL_NATIVE_BUILD_TARGETS = [
@@ -363,9 +360,6 @@ async function buildNativeForHost(version, rawArgs = [], env = process.env) {
     ["zmq/samurai_scenario_worker", "samurai_scenario_worker"],
     ["zmq/samurai_defense_worker", "samurai_defense_worker"],
     ["zmq/samurai_telco_worker", "samurai_telco_worker"],
-    ["l4/test_100k_tcp_flows", "samurai_bench_100k_tcp"],
-    ["l4/test_1m_tcp_flows", "samurai_bench_1m_tcp"],
-    ["zmq/bench_l7_stateful_userspace", "samurai_bench_l7"],
   ];
   for (const [rel, name] of copyMap) {
     const src = path.join(buildDir, rel);

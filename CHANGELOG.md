@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.5.1] - 2026-12-05
+
+### Fixed
+- **Docker, Entrypoint, Release CI & npm Launcher Build Targets (`Dockerfile`, `docker/samurai-entrypoint.sh`, `.github/workflows/release.yml`, `npm/lib/launcher.js`)**:
+  - Removed stale references to the deleted in-memory benchmark harnesses (`test_100k_tcp_flows`, `test_1m_tcp_flows`, `bench_l7_stateful_userspace`) that broke the `Docker & Helm Deployment Smoke` CI job.
+- **Version Bump (`3.5.1`)**:
+  - Bumped canonical SemVer across `npm/package.json`, `pyproject.toml`, Helm `appVersion`, `CITATION.cff`, `samurai/__init__.py`, `samurai/mcp/protocol.hpp`, Docker image tag references, tests, and documentation to `3.5.1`.
+
 ## [3.5.0] - 2026-11-27
 
 ### Changed
